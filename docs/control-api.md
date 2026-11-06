@@ -26,26 +26,32 @@ Example response:
   "version": "2.4.0",
   "firmwareVersion": "2.4.0",
   "board": "ESP32-WROVER-IE-N16R8",
+  "hardware": "tpa3126",
   "flash_size_mb": 16,
   "ota_partition_size": 6553600,
   "ota_supported": true,
   "update_in_progress": false,
   "runtime_mode": "snapclient",
-  "power_source": "battery",
+  "power_source": "mains",
   "channel_mode": "stereo",
   "bluetooth_name": "CoolCube",
   "battery": {
+    "available": false
+  },
+  "supply": {
     "available": true,
-    "voltage": 16.42,
-    "percent": 95,
-    "current": 1.238,
-    "power": 20.32
+    "voltage": 15.84
+  },
+  "amplifier": {
+    "state": "playing",
+    "fault": false
   },
   "capabilities": {
     "channel_modes": ["stereo", "left", "right"],
     "bluetooth_name": true,
     "power_source": true,
-    "battery_telemetry": true,
+    "battery_telemetry": false,
+    "supply_telemetry": true,
     "snapclient_dsp": false,
     "snapclient_dsp_update": false,
     "firmware_update": true
@@ -62,6 +68,15 @@ Battery fields:
 - `current`: signed current in amperes; positive for load draw from `IN+` to `IN-`
 - `power`: power usage in watts
 - `capabilities.battery_telemetry`: `true` when these INA236 fields are supported
+
+Board fields (TPA3126 build):
+
+- `hardware`: PCB the firmware was built for (`tpa3126`); check before OTA
+- `supply.available` / `supply.voltage`: PVDD supply voltage from the GPIO36 divider
+- `amplifier.state`: `off`, `dac-released`, `enabled-muted`, `playing`, or `fault`
+- `amplifier.fault`: `true` while a TPA3126 fault is latched
+- `capabilities.supply_telemetry`: `true` when the `supply` object is reported
+- `capabilities.battery_telemetry`: `false`; the INA236 is not fitted
 
 OTA fields:
 

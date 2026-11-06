@@ -8,6 +8,8 @@
 #include "board_config.h"
 #include "channel_mode_store.h"
 #include "power_source_store.h"
+#include "amp_control.h"
+#include "supply_monitor.h"
 #include "project_snap_processor_rtos.h"
 #include "snapclient_config.h"
 
@@ -656,6 +658,8 @@ void SnapclientMode::sendControlStatus() {
   response += app_config::FIRMWARE_VERSION;
   response += "\",\"board\":\"";
   response += app_config::TARGET_MODULE;
+  response += "\",\"hardware\":\"";
+  response += board_config::BOARD_ID;
   response += "\",\"flash_size_mb\":";
   response += ESP.getFlashChipSize() / (1024 * 1024);
   response += ",\"ota_partition_size\":";
@@ -686,7 +690,22 @@ void SnapclientMode::sendControlStatus() {
     response += String(battery.power, 2);
   }
   response += "}";
-  response += ",\"capabilities\":{\"channel_modes\":[\"stereo\",\"left\",\"right\"],\"bluetooth_name\":true,\"power_source\":true,\"battery_telemetry\":true,\"snapclient_dsp\":false,\"snapclient_dsp_update\":false,\"firmware_update\":";
+  const supply_monitor::Status supply = supply_monitor::status();
+  response += ",\"supply\":{\"available\":";
+  response += supply.available ? "true" : "false";
+  if (supply.available) {
+    response += ",\"voltage\":";
+    response += String(supply.voltage, 2);
+  }
+  response += "}";
+  response += ",\"amplifier\":{\"state\":\"";
+  response += amp_control::stateName();
+  response += "\",\"fault\":";
+  response += amp_control::faultLatched() ? "true" : "false";
+  response += "}";
+  response += ",\"capabilities\":{\"channel_modes\":[\"stereo\",\"left\",\"right\"],\"bluetooth_name\":true,\"power_source\":true,\"battery_telemetry\":";
+  response += board_config::BATTERY_MONITOR_ENABLED ? "true" : "false";
+  response += ",\"supply_telemetry\":true,\"snapclient_dsp\":false,\"snapclient_dsp_update\":false,\"firmware_update\":";
   response += otaSupported ? "true" : "false";
   response += "}";
   response += "}";

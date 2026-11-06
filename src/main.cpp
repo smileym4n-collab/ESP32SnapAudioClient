@@ -3,16 +3,18 @@
   Version: 2.4.0
   Framework: Arduino (PlatformIO)
 
-  Pin map (ESP32-WROVER-IE-N16R8 -> external I2S DAC):
-    GPIO26 -> I2S BCLK
-    GPIO25 -> I2S LRCLK / WS
-    GPIO13 -> I2S DOUT
-    GPIO21 -> INA236 SDA
-    GPIO19 -> INA236 SCL
-    GPIO23 -> Runtime mode-toggle button (active low with internal pull-up)
-    GPIO32 -> Wi-Fi/Snapclient status LED (active low, common-anode RGB)
-    GPIO33 -> Bluetooth status LED (active low, common-anode RGB)
-    GPIO14 -> Low battery warning LED (active low, common-anode RGB)
+  Board: TPA3126 + PCM5122 active-speaker PCB (ESP32-WROVER-IE-N16R8)
+  Pin map:
+    GPIO26 -> PCM5122 BCK        GPIO25 -> PCM5122 LRCK    GPIO13 -> PCM5122 DIN
+    GPIO21 -> PCM5122 SDA        GPIO19 -> PCM5122 SCL     GPIO18 -> PCM5122 XSMT
+    GPIO27 -> TPA3126 SDZ (HIGH = enabled)
+    GPIO23 -> TPA3126 MUTE (HIGH = mute)
+    GPIO35 <- TPA3126 FAULTZ (LOW = fault)
+    GPIO36 <- PVDD / 11 supply sense
+    GPIO34 <- Volume pot wiper (J2 pin 3)
+    GPIO22 <- Mode button (J2 pin 2, active low, 10k pull-up)
+    GPIO32 -> Wi-Fi status LED (J2 pin 8)
+    GPIO33 -> Bluetooth status LED (J2 pin 6)
 
   Notes:
   - Cold boot always starts in Snapclient mode.
@@ -26,6 +28,7 @@
 
 #include "AudioTools/AudioLibs/MemoryManager.h"
 
+#include "amp_control.h"
 #include "bluetooth_mode.h"
 #include "dsp_control.h"
 #include "boot_mode_selector.h"
@@ -35,6 +38,7 @@
 #include "runtime_mode.h"
 #include "snapclient_config.h"
 #include "snapclient_mode.h"
+#include "supply_monitor.h"
 
 namespace {
 
@@ -60,6 +64,9 @@ void configurePsramAllocator() {
 }  // namespace
 
 void setup() {
+  // Hold the amplifier in shutdown, muted, with the DAC hardware-muted before
+  // anything else runs.
+  amp_control::earlyBegin();
   Serial.begin(app_config::SERIAL_BAUD);
   delay(200);
 
@@ -68,30 +75,27 @@ void setup() {
 
   Serial.printf("\n[boot] %s\n", app_config::PROJECT_TITLE);
   Serial.printf("[version] %s\n", app_config::FIRMWARE_VERSION);
-  Serial.printf("[target] %s\n", app_config::TARGET_MODULE);
+  Serial.printf("[target] %s board=%s\n", app_config::TARGET_MODULE,
+                board_config::BOARD_NAME);
   Serial.printf("[cpu] %u MHz\n", getCpuFrequencyMhz());
   configurePsramAllocator();
 
   const auto selectedMode = detectOperatingMode();
   dsp_control::begin(selectedMode == app_config::OperatingMode::Bluetooth);
+  amp_control::begin();
+  supply_monitor::begin();
   gActiveMode = selectedMode == app_config::OperatingMode::Snapclient
                     ? static_cast<RuntimeMode *>(&gSnapclientMode)
                     : static_cast<RuntimeMode *>(&gBluetoothMode);
 
   Serial.printf("[boot] selected mode=%s\n", gActiveMode->name());
-  Serial.printf("[led] wifi=GPIO%d blink connecting/solid connected, bt=GPIO%d blink waiting/solid connected, low_battery=GPIO%d below %d%%\n",
+  Serial.printf("[led] wifi=GPIO%d blink connecting/solid connected, bt=GPIO%d blink waiting/solid connected\n",
                 board_config::WIFI_STATUS_LED_PIN,
-                board_config::BT_STATUS_LED_PIN,
-                board_config::LOW_BATTERY_LED_PIN,
-                app_config::BATTERY_LOW_WARNING_PERCENT);
+                board_config::BT_STATUS_LED_PIN);
   Serial.printf("[button] pin=%d, press while running to toggle mode and reboot\n",
                 board_config::BOOT_MODE_BUTTON_PIN);
-  Serial.printf("[battery] INA236=%s sda=GPIO%d scl=GPIO%d shunt=%.3f ohm\n",
-                board_config::BATTERY_MONITOR_ENABLED ? "enabled" : "disabled",
-                board_config::BATTERY_I2C_SDA_PIN,
-                board_config::BATTERY_I2C_SCL_PIN,
-                app_config::BATTERY_SHUNT_RESISTANCE_OHMS);
-  Serial.println("[serial] commands: 'b' -> Bluetooth, 's' -> Snapclient, 't' -> toggle");
+  Serial.println("[battery] INA236 not fitted on this board; PVDD sense on GPIO36");
+  Serial.println("[serial] commands: 'b' -> Bluetooth, 's' -> Snapclient, 't' -> toggle, 'amp' / 'dsp ...' lines");
   gModeLed.setMode(selectedMode);
   gModeSwitch.begin(selectedMode);
   gModeSwitch.setRuntimeMode(gActiveMode);
@@ -112,6 +116,8 @@ void loop() {
   gModeLed.update();
   gModeSwitch.update();
   dsp_control::service();
+  amp_control::service();
+  supply_monitor::update();
 
   if (gActiveMode != nullptr) {
     gActiveMode->loop();

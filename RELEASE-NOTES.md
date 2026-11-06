@@ -1,5 +1,18 @@
 # Release Notes - ESP32 Audio Client v2.4.0
 
+## [Unreleased] — TPA3126 + PCM5122 board (`tpa3126` branch)
+
+Dedicated build for the TPA3126 active-speaker PCB. This build is not compatible with the earlier bench wiring, because GPIO23 is now the amplifier MUTE line. `/api/status` reports `"hardware": "tpa3126"`. The pin map, sequencing and bring-up checklist are in [docs/tpa3126-board.md](docs/tpa3126-board.md).
+
+- New pins: PCM5122 SCL GPIO19 and XSMT GPIO18; TPA3126 SDZ GPIO27, MUTE GPIO23 and FAULTZ GPIO35; PVDD sense GPIO36; volume pot GPIO34; mode button GPIO22.
+- Startup order: muted DAC with valid I2S, then XSMT released, then SDZ enabled, then a 60 ms wait, then MUTE released and a 20 ms master ramp. On restart the order reverses. A FAULTZ fault mutes and shuts the amplifier down and stays latched until `amp clear`.
+- API additions: `hardware`, `supply.voltage`, `amplifier.state` / `amplifier.fault` and `capabilities.supply_telemetry`.
+- Not hardware-verified. `VERSION` stays `2.4.0`; no tag or push.
+
+Validation: `pio run` passed and `python3 scripts/test_dsp.py` passed. Built firmware image: `2075920` bytes. Linked flash usage: `2069337` / `6553600` bytes. Static RAM: `73168` / `327680` bytes.
+
+Manual checklist: the full checklist is in [docs/tpa3126-board.md](docs/tpa3126-board.md). Verify the safe boot state, the SDZ→MUTE timing on a scope, PCM5122 run state, pot calibration, LED polarity, pop-free mode-switch and OTA restarts, and fault latching with `amp clear`.
+
 ## [Unreleased] — Mission 730 bench DSP
 
 The volume-pot wiper is mapped to GPIO35 (ADC1). It now owns the

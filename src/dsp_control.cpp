@@ -26,6 +26,9 @@ unsigned compiledRate = 0;
 bool bluetooth = false, dirty = true, dacConfigured = false, dacOkay = true, dacMuted = true;
 bool preparedValid = false;
 bool stopped = false, potEnabled = false, unsaved = false;
+// Output gate owned by the amplifier sequencer: closed until the TPA3126 is
+// enabled and unmuted, so the engine's 20 ms master ramp is the volume ramp.
+bool outputGateOpen = true, outputReadyState = false;
 float toneHz = 0, toneDb = -30, potFiltered = 0, masterDb = 0;
 int adcRaw = -1;
 uint32_t lastPotMs = 0;
@@ -130,7 +133,7 @@ void dacStatus() {
 }
 void masterUpdate() {
   if (!potEnabled) masterDb = config.masterDb;
-  engine.setMaster(masterDb <= -80 ? 0 : dbGain(masterDb));
+  engine.setMaster((!outputGateOpen || masterDb <= -80) ? 0 : dbGain(masterDb));
 }
 void hardwareBegin() {
   const int sda = board_config::PCM5122_I2C_SDA_PIN;
@@ -286,11 +289,12 @@ void process(const int16_t *input, int16_t *output, size_t frames) {
 void stop() {
   stopped = true;
   engine.setAllowed(false);
+  outputReadyState = false;
   if (dacConfigured && dacOkay) dacOkay = dacWrite(0, 0) && dacWrite(3, 0x11);
   dacMuted = true;
 }
 void service() {
-  if (!workspaceOkay) { engine.setAllowed(false); return; }
+  if (!workspaceOkay) { outputReadyState = false; engine.setAllowed(false); return; }
   const unsigned rate = requestedRate.load();
   if ((dirty || rate != compiledRate) && !engine.pending() && validFormat.load()) {
     Prepared prepared;
@@ -304,6 +308,7 @@ void service() {
       // A lower negotiated rate can invalidate a saved high-frequency filter.
       // Stay silent until corrected; never silently replace a tuned crossover.
       engine.setAllowed(false);
+      outputReadyState = false;
       preparedValid = false;
       if (compiledRate != rate || dirty) Serial.printf("[dsp] output ZERO: %s\n", error);
       compiledRate = rate;
@@ -341,7 +346,14 @@ void service() {
     if (dacOkay) dacMuted = false;
     else Serial.println("[dsp] DAC unmute failed; output held at zero");
   }
+  outputReadyState = ready && dacOkay && !dacMuted;
   engine.setAllowed(ready && dacOkay);
+}
+bool outputReady() { return outputReadyState; }
+void setOutputGate(bool open) {
+  if (outputGateOpen == open) return;
+  outputGateOpen = open;
+  masterUpdate();
 }
 void command(char *line) {
   char *tokens[12] = {};

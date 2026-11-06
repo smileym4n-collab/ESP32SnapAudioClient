@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "amp_control.h"
 #include "board_config.h"
 #include "dsp_control.h"
 #include "snapclient_config.h"
@@ -215,6 +216,9 @@ void AudioOutputController::muteForRestart(uint32_t durationMs) {
     delay(1);
   } while ((millis() - startMs) < durationMs);
 
+  // Shut the amplifier down while BCK/LRCK are still running so the PCM5122
+  // XSMT soft-mute ramp completes before the clocks stop.
+  amp_control::shutdown();
   i2sOut_.flush();
   dsp_control::stop();
 }

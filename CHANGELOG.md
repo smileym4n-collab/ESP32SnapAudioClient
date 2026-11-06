@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- `tpa3126` branch: dedicated firmware for the TPA3126 + PCM5122 PCB. The pin map comes from the KiCad netlist of 2026-10-23: PCM5122 SCL moves to GPIO19, the volume pot to GPIO34 (provisional 80–2700 raw endpoints), and the mode button to GPIO22. The low-battery LED and INA236 are removed, and the status LEDs are assumed active-high.
+- Added `amp_control`, which sequences PCM5122 XSMT (GPIO18) and TPA3126 SDZ (GPIO27) / MUTE (GPIO23) as the schematic requires. It latches TPA3126 FAULTZ (GPIO35) faults with no automatic retry, and adds `amp` / `amp clear` serial commands. An `esp_restart()` shutdown handler mutes and disables the amplifier on every software restart path.
+- Added a DSP output gate so the master level stays at zero until the amplifier is unmuted, then ramps up over 20 ms.
+- Added PVDD supply sensing on GPIO36 (÷11 divider) with low/high warnings.
+- `/api/status` adds `hardware`, `supply`, `amplifier` and `capabilities.supply_telemetry`. `capabilities.battery_telemetry` now follows the INA236 setting and is `false` on this board.
+- Added [docs/tpa3126-board.md](docs/tpa3126-board.md) with the sequencing design and a bench bring-up checklist.
+
 - Mapped the volume-pot wiper to ADC1 GPIO35. The pot now owns the common DSP master level; raw ADC endpoints remain provisional pending bench calibration.
 
 - Added throttled live `[dsp-pot]` serial output while the pot moves, reporting the GPIO35 raw ADC value, filtered value, calibrated position percentage and resulting master gain.

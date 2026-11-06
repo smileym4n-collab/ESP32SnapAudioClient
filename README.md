@@ -1,5 +1,7 @@
 # ESP32 Audio Client
 
+> **`tpa3126` branch:** dedicated firmware for the TPA3126 + PCM5122 active-speaker PCB. It is not compatible with the earlier bench wiring (GPIO23 is now amplifier MUTE). Pin map below; bring-up procedure in [docs/tpa3126-board.md](docs/tpa3126-board.md).
+
 
 > Unreleased working-tree addition: [EQ/DSP operator guide](docs/eq-dsp-operator-guide.md) and [Mission 730 active speaker DSP implementation notes](docs/speaker-dsp.md). Read the GPIO placeholders, changed physical HIGH/LOW outputs, command reference and scope procedure before using populated amplifiers. This bench implementation keeps `VERSION` at `2.4.0` pending hardware verification.
 
@@ -41,23 +43,30 @@ resistance.
 
 All hardware assignments live in [board_config.h](include/board_config.h).
 
+TPA3126 + PCM5122 PCB (KiCad `Kicadprojects/TPA3126`, schematic 2026-10-23):
+
 | Function | GPIO | Notes |
 | --- | --- | --- |
-| I2S BCLK | `GPIO26` | External DAC bit clock |
-| I2S LRCLK / WS | `GPIO25` | External DAC word select |
-| I2S DOUT | `GPIO13` | External DAC serial data input |
-| PCM5122 SDA | `GPIO21` | DAC control-bus data |
-| PCM5122 SCL | `GPIO22` | DAC control-bus clock |
-| Volume pot wiper | `GPIO35` | IO35, ADC1 input-only |
-| Mode button | `GPIO23` | Momentary, active-low, internal pull-up |
-| Wi-Fi LED | `GPIO32` | Snapclient/Wi-Fi status, active-low common-anode |
-| Bluetooth LED | `GPIO33` | Bluetooth status, active-low common-anode |
-| Low-battery LED | `GPIO14` | Red low-battery warning, active-low common-anode |
+| PCM5122 BCK | `GPIO26` | 22R series |
+| PCM5122 LRCK | `GPIO25` | 22R series |
+| PCM5122 DIN | `GPIO13` | 22R series |
+| PCM5122 SDA | `GPIO21` | 4k7 pull-up, address `0x4C` |
+| PCM5122 SCL | `GPIO19` | 4k7 pull-up |
+| PCM5122 XSMT | `GPIO18` | 10k pull-down; HIGH releases the DAC hardware mute |
+| TPA3126 SDZ | `GPIO27` | 100k pull-down; HIGH enables the amplifier |
+| TPA3126 MUTE | `GPIO23` | 100k pull-up; HIGH = mute, LOW = play |
+| TPA3126 FAULTZ | `GPIO35` | Open drain, 100k pull-up; LOW = fault |
+| PVDD sense | `GPIO36` | PVDD / 11 (R27 100k / R28 10k) |
+| Volume pot wiper | `GPIO34` | J2 pin 3; ~2.27 V full travel, open wiper = mute |
+| Mode button | `GPIO22` | J2 pin 2 to GND, 10k pull-up |
+| Wi-Fi LED | `GPIO32` | J2 pin 8 via 1k; assumed active-high |
+| Bluetooth LED | `GPIO33` | J2 pin 6 via 1k; assumed active-high |
 
-No MCLK line is used — PCM5102-style DACs generate their own clocks from BCLK.
-The INA236 is not fitted on this PCB and its firmware support is disabled.
-If your LEDs are wired as GPIO → resistor → LED → GND instead of common-anode,
-flip the matching `*_ACTIVE_HIGH` flag in `board_config.h`.
+No MCLK line is used: PCM5122 SCK is grounded and its PLL runs from BCK.
+PCM5122 left drives the tweeter (J17) and right drives the woofer (J16); the DSP
+default HIGH = LEFT matches this. The INA236 and low-battery LED are not fitted.
+If the front-panel LEDs are common-anode, set the `*_ACTIVE_HIGH` flags in
+`board_config.h` to `false`.
 
 ## Quick start
 

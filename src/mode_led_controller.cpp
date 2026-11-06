@@ -5,7 +5,9 @@
 void ModeLedController::begin() {
   pinMode(board_config::WIFI_STATUS_LED_PIN, OUTPUT);
   pinMode(board_config::BT_STATUS_LED_PIN, OUTPUT);
-  pinMode(board_config::LOW_BATTERY_LED_PIN, OUTPUT);
+  if (board_config::LOW_BATTERY_LED_PIN >= 0) {
+    pinMode(board_config::LOW_BATTERY_LED_PIN, OUTPUT);
+  }
   writeWifiLed(false);
   writeBtLed(false);
   writeLowBatteryLed(false);
@@ -147,6 +149,9 @@ void ModeLedController::writeBtLed(bool on) {
 
 void ModeLedController::writeLowBatteryLed(bool on) {
   lowBatteryLedOn_ = on;
+  if (board_config::LOW_BATTERY_LED_PIN < 0) {
+    return;  // no low-battery LED fitted on this board
+  }
   const int level =
       on ? (board_config::LOW_BATTERY_LED_ACTIVE_HIGH ? HIGH : LOW)
          : (board_config::LOW_BATTERY_LED_ACTIVE_HIGH ? LOW : HIGH);

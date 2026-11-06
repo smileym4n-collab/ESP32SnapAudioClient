@@ -10,4 +10,8 @@ void outputStarted(bool started);
 void routing(unsigned mode);
 void process(const int16_t *input, int16_t *output, size_t frames);
 void stop();
+// True once coefficients, I2S format and the PCM5122 soft-unmute are all valid.
+bool outputReady();
+// Gate the master level to zero (closed) or the configured level (open).
+void setOutputGate(bool open);
 }  // namespace dsp_control

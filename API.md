@@ -20,26 +20,32 @@ Example response:
   "version": "2.4.0",
   "firmwareVersion": "2.4.0",
   "board": "ESP32-WROVER-IE-N16R8",
+  "hardware": "tpa3126",
   "flash_size_mb": 16,
   "ota_partition_size": 6553600,
   "ota_supported": true,
   "update_in_progress": false,
   "runtime_mode": "snapclient",
-  "power_source": "battery",
+  "power_source": "mains",
   "channel_mode": "stereo",
   "bluetooth_name": "CoolCube",
   "battery": {
+    "available": false
+  },
+  "supply": {
     "available": true,
-    "voltage": 16.42,
-    "percent": 95,
-    "current": 1.238,
-    "power": 20.32
+    "voltage": 15.84
+  },
+  "amplifier": {
+    "state": "playing",
+    "fault": false
   },
   "capabilities": {
     "channel_modes": ["stereo", "left", "right"],
     "bluetooth_name": true,
     "power_source": true,
-    "battery_telemetry": true,
+    "battery_telemetry": false,
+    "supply_telemetry": true,
     "snapclient_dsp": false,
     "snapclient_dsp_update": false,
     "firmware_update": true
@@ -55,6 +61,7 @@ Fields:
 | `version` | string | Legacy firmware version field, same value as `firmwareVersion` |
 | `firmwareVersion` | string | Firmware version to display in SnapApp |
 | `board` | string | Target board/module name |
+| `hardware` | string | PCB the firmware was built for, for example `tpa3126`. Check this before OTA so a build for one PCB is not flashed onto another |
 | `flash_size_mb` | number | Detected flash chip size in MB |
 | `ota_partition_size` | number | Inactive OTA app partition size in bytes, or `0` if unavailable |
 | `ota_supported` | boolean | `true` when `POST /api/firmware` can accept app-image uploads |
@@ -68,10 +75,15 @@ Fields:
 | `battery.percent` | number | Estimated 4S battery percentage, `0..100` |
 | `battery.current` | number | Signed INA236 current in amperes; positive for load draw from `IN+` to `IN-` |
 | `battery.power` | number | INA236 power usage in watts |
+| `supply.available` | boolean | `true` when the PVDD supply sense has a reading (TPA3126 board) |
+| `supply.voltage` | number | PVDD input supply voltage in volts, from the GPIO36 divider |
+| `amplifier.state` | string | `off`, `dac-released`, `enabled-muted`, `playing`, or `fault` |
+| `amplifier.fault` | boolean | `true` when a TPA3126 FAULTZ event is latched; audio stays shut down until cleared on the serial console |
 | `capabilities.channel_modes` | string array | Channel modes accepted by `POST /api/channel-mode` |
 | `capabilities.bluetooth_name` | boolean | `true` when `POST /api/bluetooth-name` is available |
 | `capabilities.power_source` | boolean | `true` when `POST /api/power-source` is available |
-| `capabilities.battery_telemetry` | boolean | `true` when this firmware supports INA236 voltage/current/power telemetry |
+| `capabilities.battery_telemetry` | boolean | `true` when this firmware supports INA236 voltage/current/power telemetry; `false` on the TPA3126 board |
+| `capabilities.supply_telemetry` | boolean | `true` when the `supply` object is reported |
 | `capabilities.snapclient_dsp` | boolean | `false`; firmware DSP/EQ controls are not available |
 | `capabilities.snapclient_dsp_update` | boolean | `false`; DSP/EQ updates are not supported |
 | `capabilities.firmware_update` | boolean | `true` when `POST /api/firmware` is available |

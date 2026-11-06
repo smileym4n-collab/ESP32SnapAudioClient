@@ -2,6 +2,7 @@
 
 #include <esp_system.h>
 
+#include "amp_control.h"
 #include "board_config.h"
 #include "dsp_control.h"
 #include "boot_mode_selector.h"
@@ -87,6 +88,7 @@ void ModeSwitchController::processSerialInput() {
       if (c == '\r' || c == '\n') {
         dspLine_[dspLineLength_] = 0;
         if (dspLineOverflow_) Serial.println("[dsp] line too long; discarded");
+        else if (strncmp(dspLine_, "amp", 3) == 0) amp_control::command(dspLine_);
         else dsp_control::command(dspLine_);
         dspLineActive_ = false;
         dspLineLength_ = 0;
@@ -98,7 +100,7 @@ void ModeSwitchController::processSerialInput() {
       } else dspLineOverflow_ = true;
       continue;
     }
-    if (c == 'd') {
+    if (c == 'd' || c == 'a') {
       dspLineActive_ = true;
       dspLine_[0] = c;
       dspLineLength_ = 1;
@@ -138,6 +140,7 @@ void ModeSwitchController::processSerialInput() {
 
 void ModeSwitchController::printSerialHelp() const {
   Serial.println("[serial] DSP commands: dsp help (newline terminated)");
+  Serial.println("[serial] amplifier commands: amp | amp clear | amp help (newline terminated)");
   Serial.println("[serial] mode commands: 'b' -> Bluetooth, 's' -> Snapclient, 't' -> toggle, '?' -> help");
 }
 
