@@ -19,6 +19,8 @@ bool sdzHigh = false;
 bool faultLowSeen = false;
 bool faultLatched_ = false;
 uint32_t faultCount = 0;
+// Bench test: enable the amplifier without the DAC/DSP being ready.
+bool testMode = false;
 
 void writeXsmt(bool released) {
   digitalWrite(board_config::DAC_XSMT_PIN, released ? HIGH : LOW);
@@ -79,7 +81,7 @@ void printStatus() {
   const auto supply = supply_monitor::status();
   Serial.printf(
       "[amp] board=%s state=%s fault=%s faults=%lu SDZ(GPIO%d)=%s MUTE(GPIO%d)=%s "
-      "XSMT(GPIO%d)=%s FAULTZ(GPIO%d)=%s dspReady=%s\n",
+      "XSMT(GPIO%d)=%s FAULTZ(GPIO%d)=%s dspReady=%s test=%s\n",
       board_config::BOARD_NAME, stateName(), faultLatched_ ? "LATCHED" : "none",
       static_cast<unsigned long>(faultCount),
       board_config::AMP_SDZ_PIN, sdzHigh ? "enabled" : "shutdown",
@@ -88,7 +90,7 @@ void printStatus() {
       board_config::DAC_XSMT_PIN,
       digitalRead(board_config::DAC_XSMT_PIN) == HIGH ? "released" : "muted",
       board_config::AMP_FAULT_PIN, faultPinLow() ? "LOW(fault)" : "high(ok)",
-      dsp_control::outputReady() ? "yes" : "no");
+      dsp_control::outputReady() ? "yes" : "no", testMode ? "ON" : "off");
   if (supply.available) {
     Serial.printf("[amp] PVDD=%.2f V%s\n", supply.voltage,
                   supply.low ? " LOW" : supply.high ? " HIGH" : "");
@@ -98,7 +100,8 @@ void printStatus() {
 }
 
 void help() {
-  Serial.println("amp | amp status | amp clear | amp help");
+  Serial.println("amp | amp status | amp clear | amp test on|off | amp help");
+  Serial.println("  amp test on: enable SDZ and release MUTE without the DAC/stream (bench only, no speakers)");
   Serial.println("  amp clear: re-arm after a latched TPA3126 fault (FAULTZ must be high)");
 }
 
@@ -152,7 +155,7 @@ void service() {
     faultLowSeen = false;
   }
 
-  const bool ready = dsp_control::outputReady();
+  const bool ready = testMode || dsp_control::outputReady();
   switch (current) {
     case State::Off:
       if (ready) {
@@ -221,6 +224,22 @@ void command(char *line) {
   }
   if (n == 2 && strcmp(tokens[1], "help") == 0) {
     help();
+    return;
+  }
+  if (n == 3 && strcmp(tokens[1], "test") == 0 &&
+      (strcmp(tokens[2], "on") == 0 || strcmp(tokens[2], "off") == 0)) {
+    if (strcmp(tokens[2], "on") == 0) {
+      if (faultLatched_) {
+        Serial.println("[amp] fault latched; 'amp clear' first");
+        return;
+      }
+      testMode = true;
+      Serial.println("[amp] TEST MODE ON: enabling without DAC/stream. No speakers.");
+    } else {
+      testMode = false;
+      shutdown();
+      Serial.println("[amp] test mode off; amplifier shut down");
+    }
     return;
   }
   if (n == 2 && strcmp(tokens[1], "clear") == 0) {

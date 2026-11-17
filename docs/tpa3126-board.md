@@ -56,14 +56,39 @@ The sequence follows the schematic's SAFE STARTUP / FAULT notes.
 A crash or watchdog reset releases the GPIOs, and the board pull resistors then
 return the amplifier to shutdown, muted.
 
+## PCM5122 control bus (software I2C)
+
+The PCM5122 is driven by a bit-banged open-drain I2C master
+([src/soft_i2c.cpp](../src/soft_i2c.cpp)) at 50 kHz, not the ESP32 I2C peripheral.
+During bring-up the peripheral timed out on every data transfer and then held
+SDA/SCL low itself, which hid the real fault. The software driver detaches the
+pads from any peripheral, clocks a stuck bus free, checks every ACK, retries
+each register write three times, and on failure reports the byte, bit and line
+levels.
+
+On SCL, the board routes ~35 mm beside LRCK at 0.2 mm on B.Cu and ~11 mm over
+BCK on In2, with the only ground plane on In1. Keep I2C traffic to boot-time
+setup where possible, and route I2C away from I2S over solid ground on the next
+revision.
+
 ## Serial commands
 
 ```text
 amp            # state, SDZ/MUTE/XSMT/FAULTZ levels, PVDD
 amp clear      # re-arm after a latched fault
 amp help
-dsp status | dsp dac | dsp help   # unchanged
+dsp status | dsp dac | dsp help
+dsp scan       # idle SDA/SCL levels + address scan (also with pins swapped)
+dsp i2ctest    # probe, write and read the PCM5122 at 50 kHz and 10 kHz with per-byte results
+dsp dac init   # retry PCM5122 setup without rebooting
 ```
+
+## Power-up order (protects the DAC)
+
+Power the board from J1 **before** connecting the serial adapter to J3, and
+disconnect the adapter before removing power. The adapter's TX line powers the
+ESP32 3V3 rail, which feeds the I2C pull-ups into an unpowered PCM5122. Do not
+power the board from J3 pin 4.
 
 ## Bench bring-up checklist
 
@@ -88,11 +113,25 @@ Do these with **no speakers connected** (or dummy loads) first.
 8. Fault path: with a dummy load, short an output briefly, or pull FAULTZ low
    through a resistor with the amp enabled. Confirm `[amp] FAULT`,
    `/api/status` → `"amplifier": {"state": "fault", "fault": true}`, then `amp clear`.
-9. Check the TPA3126 FAULTZ behaviour while SDZ is low on the real part. The
-   firmware ignores FAULTZ then; `amp` shows the raw level for confirmation.
+9. TPA3126 FAULTZ reads LOW while SDZ is low on this board (observed
+   2026-11-10). The firmware ignores it until SDZ has been high for 100 ms; with
+   the amplifier enabled, FAULTZ stayed high and no fault latched.
 10. JP1: open = tweeter series capacitor C21 in circuit (two-way, default DSP
     crossover 2400 Hz). Linked = stereo bypass; set a full-range DSP configuration
     before using it, as the firmware cannot detect JP1.
+
+## Bench results (2026-11-10)
+
+- Boot, Wi-Fi, Snapclient, PVDD sense (13.8 V on a bench supply) and the volume
+  pot (raw 0 to ~2690 over full travel) work.
+- PCM5122 I2C failed until the U2 solder joints were reflowed and cleaned: SDA
+  and then SCL were held at 0.3–1 V by residue or a near-bridge around pins
+  10–13. Afterwards the DAC acknowledged at `0x4C` and configured at boot.
+- With a stream playing, the sequence ran `dac-released` → `enabled-muted`
+  (+16 ms) → `playing` (+111 ms). `dsp dac` reported PLL on, BCK ratio 32,
+  analogue mute released and power state 5 (run).
+- Not yet checked: real drivers, scope timing, pop-free restart, fault
+  injection, LED polarity, mode button.
 
 ## Open items
 

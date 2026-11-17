@@ -11,6 +11,9 @@
 #include <esp_heap_caps.h>
 #endif
 #include "board_config.h"
+#ifdef ESP32
+#include "soft_i2c.h"
+#endif
 
 namespace dsp_control {
 namespace {
@@ -34,16 +37,42 @@ int adcRaw = -1;
 uint32_t lastPotMs = 0;
 uint32_t lastPotReportMs = 0;
 int lastPotReportRaw = -1;
+bool potLogEnabled = true;
 const char *configState = "defaults";
 const char *types[] = {"peak", "lowshelf", "highshelf", "notch"};
 
+int lastI2cError = 0;
+int lastI2cRegister = -1;
 bool dacWrite(uint8_t reg, uint8_t value) {
+#ifdef ESP32
+  int error = 0;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    error = soft_i2c::writeRegister(board_config::PCM5122_I2C_ADDRESS, reg, value);
+    if (error == 0) return true;
+    soft_i2c::recoverBus();
+  }
+#else
   Wire1.beginTransmission(board_config::PCM5122_I2C_ADDRESS);
   Wire1.write(reg);
   Wire1.write(value);
-  return Wire1.endTransmission() == 0;
+  const int error = Wire1.endTransmission();
+  if (error == 0) return true;
+#endif
+  lastI2cError = error;
+  lastI2cRegister = reg;
+  return false;
 }
 bool dacRead(uint8_t reg, uint8_t &value) {
+#ifdef ESP32
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    const int error = soft_i2c::readRegister(board_config::PCM5122_I2C_ADDRESS, reg, value);
+    if (error == 0) return true;
+    lastI2cError = error;
+    lastI2cRegister = reg;
+    soft_i2c::recoverBus();
+  }
+  return false;
+#else
   Wire1.beginTransmission(board_config::PCM5122_I2C_ADDRESS);
   Wire1.write(reg);
   if (Wire1.endTransmission(false) != 0 ||
@@ -53,6 +82,7 @@ bool dacRead(uint8_t reg, uint8_t &value) {
   }
   value = static_cast<uint8_t>(Wire1.read());
   return true;
+#endif
 }
 const char *dacPowerStateName(uint8_t state) {
   switch (state & 0x0F) {
@@ -135,6 +165,46 @@ void masterUpdate() {
   if (!potEnabled) masterDb = config.masterDb;
   engine.setMaster((!outputGateOpen || masterDb <= -80) ? 0 : dbGain(masterDb));
 }
+const char *i2cErrorName(int error) {
+  switch (error) {
+    case 0: return "ok";
+    case 1: return "data too long";
+    case 2: return "address NACK - nothing answered";
+    case 3: return "data NACK";
+    case 4: return "bus error";
+    case 5: return "timeout - SCL/SDA held low?";
+    default: return "unknown";
+  }
+}
+bool dacProgram() {
+  // TI PCM5122 SLAS763C section 8.3.6.3 requires software-mode 3-wire I2S
+  // to program the PLL and all clock dividers. BCK is 32*fS for our 16-bit
+  // stereo frames. Table 131's 44.1/48-kHz, ratio-32 settings share these
+  // values: BCK * 32 * 2 = 2048*fS, DSP=1024*fS, DAC=128*fS,
+  // OSR=16*fS and charge-pump clock=32*fS.
+  return
+      dacWrite(0, 0) &&
+      dacWrite(3, 0x11) &&       // soft mute L/R while clock tree changes
+      dacWrite(2, 0x10) &&       // request standby
+      dacWrite(4, 0x01) &&       // PLL enabled
+      dacWrite(13, 0x10) &&      // PLL reference = BCK
+      dacWrite(14, 0x10) &&      // DAC clock source = PLL
+      dacWrite(20, 0x00) &&      // PLL P = 1
+      dacWrite(21, 0x20) &&      // PLL J = 32
+      dacWrite(22, 0x00) && dacWrite(23, 0x00) && // PLL D = 0000
+      dacWrite(24, 0x01) &&      // PLL R = 2
+      dacWrite(27, 0x01) &&      // DSP divider = 2
+      dacWrite(28, 0x0F) &&      // DAC divider = 16
+      dacWrite(29, 0x03) &&      // NCP divider = 4
+      dacWrite(30, 0x07) &&      // OSR divider = 8
+      dacWrite(34, 0x00) &&      // single-speed fS, 8x interpolation
+      dacWrite(35, 0x04) && dacWrite(36, 0x00) && // IDAC = 1024
+      dacWrite(37, 0x1A) &&      // ignore absent SCK, manual dividers
+      dacWrite(40, 0x00) &&      // 16-bit I2S
+      dacWrite(61, 48) && dacWrite(62, 48) && // fixed 0-dB volume
+      dacWrite(19, 0x01) && dacWrite(19, 0x00) && // resync clock tree
+      dacWrite(2, 0x00);         // normal operation when BCK/LRCK arrive
+}
 void hardwareBegin() {
   const int sda = board_config::PCM5122_I2C_SDA_PIN;
   const int scl = board_config::PCM5122_I2C_SCL_PIN;
@@ -146,36 +216,24 @@ void hardwareBegin() {
         (sda == board_config::BATTERY_I2C_SDA_PIN || sda == board_config::BATTERY_I2C_SCL_PIN ||
          scl == board_config::BATTERY_I2C_SDA_PIN || scl == board_config::BATTERY_I2C_SCL_PIN);
     dacOkay = sda >= 0 && scl >= 0 && sda != scl && !batteryConflict;
+#ifdef ESP32
+    // Software open-drain I2C: the ESP32 I2C peripheral timed out on every
+    // data transfer on this PCB (see docs/tpa3126-board.md).
+    if (dacOkay) dacOkay = soft_i2c::begin(sda, scl, 50000);
+#else
     if (dacOkay) dacOkay = Wire1.begin(sda, scl, 100000);
     Wire1.setTimeOut(10);
-    // TI PCM5122 SLAS763C section 8.3.6.3 requires software-mode 3-wire I2S
-    // to program the PLL and all clock dividers. BCK is 32*fS for our 16-bit
-    // stereo frames. Table 131's 44.1/48-kHz, ratio-32 settings share these
-    // values: BCK * 32 * 2 = 2048*fS, DSP=1024*fS, DAC=128*fS,
-    // OSR=16*fS and charge-pump clock=32*fS.
-    if (dacOkay) dacOkay =
-        dacWrite(0, 0) &&
-        dacWrite(3, 0x11) &&       // soft mute L/R while clock tree changes
-        dacWrite(2, 0x10) &&       // request standby
-        dacWrite(4, 0x01) &&       // PLL enabled
-        dacWrite(13, 0x10) &&      // PLL reference = BCK
-        dacWrite(14, 0x10) &&      // DAC clock source = PLL
-        dacWrite(20, 0x00) &&      // PLL P = 1
-        dacWrite(21, 0x20) &&      // PLL J = 32
-        dacWrite(22, 0x00) && dacWrite(23, 0x00) && // PLL D = 0000
-        dacWrite(24, 0x01) &&      // PLL R = 2
-        dacWrite(27, 0x01) &&      // DSP divider = 2
-        dacWrite(28, 0x0F) &&      // DAC divider = 16
-        dacWrite(29, 0x03) &&      // NCP divider = 4
-        dacWrite(30, 0x07) &&      // OSR divider = 8
-        dacWrite(34, 0x00) &&      // single-speed fS, 8x interpolation
-        dacWrite(35, 0x04) && dacWrite(36, 0x00) && // IDAC = 1024
-        dacWrite(37, 0x1A) &&      // ignore absent SCK, manual dividers
-        dacWrite(40, 0x00) &&      // 16-bit I2S
-        dacWrite(61, 48) && dacWrite(62, 48) && // fixed 0-dB volume
-        dacWrite(19, 0x01) && dacWrite(19, 0x00) && // resync clock tree
-        dacWrite(2, 0x00);         // normal operation when BCK/LRCK arrive
-    if (!dacOkay) Serial.println("[dsp] PCM5122 setup failed; DSP output held at zero");
+#endif
+    if (dacOkay) dacOkay = dacProgram();
+    if (!dacOkay) {
+      Serial.printf("[dsp] PCM5122 setup failed at register %d (I2C error %d: %s); DSP output held at zero. Try 'dsp i2ctest'\n",
+                    lastI2cRegister, lastI2cError, i2cErrorName(lastI2cError));
+#ifdef ESP32
+      const auto &f = soft_i2c::lastFailure();
+      Serial.printf("[dsp] soft-I2C failure: byte %d bit %d, SDA=%s SCL=%s\n", f.stage, f.bit,
+                    soft_i2c::sdaHigh() ? "HIGH" : "LOW", soft_i2c::sclHigh() ? "HIGH" : "LOW");
+#endif
+    }
     else Serial.printf("[dsp] PCM5122 ACK address=0x%02X SDA=%d SCL=%d; 3-wire BCK-PLL, 16-bit I2S, 0 dB, soft mute requested\n",
                        board_config::PCM5122_I2C_ADDRESS, sda, scl);
   }
@@ -220,14 +278,106 @@ void status() {
     }
   }
 }
+#ifdef ESP32
+const char *byteName(int stage) {
+  switch (stage) {
+    case 0: return "address+W";
+    case 1: return "register";
+    case 2: return "data/address+R";
+    case 3: return "read data";
+    default: return "START/STOP";
+  }
+}
+void lineLevels(const char *when) {
+  Serial.printf("[i2ctest] %s: SDA=%s SCL=%s\n", when,
+                soft_i2c::sdaHigh() ? "HIGH" : "LOW", soft_i2c::sclHigh() ? "HIGH" : "LOW");
+}
+void reportResult(const char *what, int error) {
+  if (error == 0) {
+    Serial.printf("[i2ctest] %-28s OK\n", what);
+    return;
+  }
+  const auto &f = soft_i2c::lastFailure();
+  Serial.printf("[i2ctest] %-28s FAIL error %d (%s) in %s byte, bit %d\n", what, error,
+                i2cErrorName(error), byteName(f.stage), f.bit);
+}
+void scanBus(int sda, int scl) {
+  soft_i2c::begin(sda, scl, 50000);
+  unsigned found = 0;
+  for (uint8_t address = 0x08; address < 0x78; ++address) {
+    if (soft_i2c::probe(address) == 0) {
+      Serial.printf("[dsp-scan] SDA=%d SCL=%d: device ACK at 0x%02X%s\n", sda, scl, address,
+                    address == board_config::PCM5122_I2C_ADDRESS ? " (expected PCM5122)" : "");
+      ++found;
+    }
+  }
+  if (!found) Serial.printf("[dsp-scan] SDA=%d SCL=%d: no devices\n", sda, scl);
+}
+#endif
+void i2cScan() {
+#ifdef ESP32
+  const int sda = board_config::PCM5122_I2C_SDA_PIN;
+  const int scl = board_config::PCM5122_I2C_SCL_PIN;
+  soft_i2c::begin(sda, scl, 50000);
+  Serial.printf("[dsp-scan] idle levels (pads released, pull-ups only): SDA GPIO%d=%s SCL GPIO%d=%s\n",
+                sda, soft_i2c::sdaHigh() ? "HIGH" : "LOW", scl, soft_i2c::sclHigh() ? "HIGH" : "LOW");
+  scanBus(sda, scl);
+  scanBus(scl, sda);  // in case SDA/SCL are swapped on the board
+  soft_i2c::begin(sda, scl, 50000);
+  Serial.println("[dsp-scan] done (software I2C, 50 kHz). 'dsp dac init' retries PCM5122 setup");
+#else
+  Serial.println("[dsp-scan] ESP32 only");
+#endif
+}
+void i2cTest() {
+#ifdef ESP32
+  const int sda = board_config::PCM5122_I2C_SDA_PIN;
+  const int scl = board_config::PCM5122_I2C_SCL_PIN;
+  const uint8_t a = board_config::PCM5122_I2C_ADDRESS;
+  for (uint32_t hz : {50000u, 10000u}) {
+    soft_i2c::begin(sda, scl, hz);
+    Serial.printf("[i2ctest] --- software I2C %lu Hz, SDA=%d SCL=%d ---\n",
+                  static_cast<unsigned long>(hz), sda, scl);
+    lineLevels("idle");
+    reportResult("probe 0x4C", soft_i2c::probe(a));
+    reportResult("write P0 R0 = 0x00", soft_i2c::writeRegister(a, 0, 0));
+    lineLevels("after write");
+    uint8_t v = 0;
+    int e = soft_i2c::readRegister(a, 2, v);
+    reportResult("read P0 R2 (standby)", e);
+    if (!e) Serial.printf("[i2ctest]   R2 = 0x%02X\n", v);
+    e = soft_i2c::readRegister(a, 118, v);
+    reportResult("read P0 R118 (power state)", e);
+    if (!e) Serial.printf("[i2ctest]   R118 = 0x%02X\n", v);
+    lineLevels("after reads");
+    Serial.printf("[i2ctest] clock stretching seen=%s\n", soft_i2c::stretchSeen() ? "YES" : "no");
+  }
+  soft_i2c::begin(sda, scl, 50000);
+  Serial.println("[i2ctest] done");
+#else
+  Serial.println("[i2ctest] ESP32 only");
+#endif
+}
+void dacReinit() {
+  if (!dacConfigured) { Serial.println("[dsp] PCM5122 I2C disabled"); return; }
+  lastI2cError = 0; lastI2cRegister = -1;
+  dacMuted = true;
+  dacOkay = dacProgram();
+  if (dacOkay) {
+    Serial.printf("[dsp] PCM5122 re-initialised OK at 0x%02X\n", board_config::PCM5122_I2C_ADDRESS);
+  } else {
+    Serial.printf("[dsp] PCM5122 re-init failed at register %d (I2C error %d: %s)\n",
+                  lastI2cRegister, lastI2cError, i2cErrorName(lastI2cError));
+  }
+}
 void help() {
-  Serial.println("dsp status | dac | help | crossover <Hz> | map high-left|high-right");
+  Serial.println("dsp status | dac | dac init | scan | i2ctest | help | crossover <Hz> | map high-left|high-right");
   Serial.println("dsp master <-80..0 dB> (only with ADC disabled; -80=mute)");
   Serial.println("dsp high|low gain <dB> | mute on|off | polarity normal|invert | delay <ms>");
   Serial.println("dsp high|low peq <1..6> peak|lowshelf|highshelf <Hz> <Q> <dB>");
   Serial.println("dsp high|low peq <1..6> notch <Hz> <Q>");
   Serial.println("dsp high|low peq <1..6> on|off|clear | peq clear");
-  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | defaults | save");
+  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | defaults | save");
 }
 bool number(const char *s, float &value) {
   if (!s || !*s) return false;
@@ -329,14 +479,17 @@ void service() {
     }
     // Bench-friendly live indication without flooding the UART/audio tasks.
     // Report the first sample, then at most four times per second while the
-    // physical control is moving by a meaningful amount.
+    // filtered position moves by at least 2% of travel, so ADC jitter at rest
+    // stays quiet. 'dsp pot log off' silences it entirely.
     const uint32_t now = millis();
-    if (lastPotReportRaw < 0 ||
-        (now-lastPotReportMs >= 250 && abs(adcRaw-lastPotReportRaw) >= 16)) {
+    const int filteredRaw = static_cast<int>(lroundf(potFiltered));
+    const int potStep = (board_config::VOLUME_ADC_MAX - board_config::VOLUME_ADC_MIN) / 50;
+    if (potLogEnabled && (lastPotReportRaw < 0 ||
+        (now-lastPotReportMs >= 250 && abs(filteredRaw-lastPotReportRaw) >= potStep))) {
       Serial.printf("[dsp-pot] GPIO%d raw=%d filtered=%.1f position=%.1f%% master=%.2f dB\n",
           board_config::VOLUME_ADC_PIN, adcRaw, potFiltered, position*100, masterDb);
       lastPotReportMs = now;
-      lastPotReportRaw = adcRaw;
+      lastPotReportRaw = filteredRaw;
     }
   }
   const bool ready = preparedValid && !stopped && started.load() && validFormat.load() &&
@@ -368,6 +521,14 @@ void command(char *line) {
   if (n == 1 || (n == 2 && eq(1, "help"))) { help(); return; }
   if (n == 2 && eq(1, "status")) { status(); return; }
   if (n == 2 && eq(1, "dac")) { dacStatus(); return; }
+  if (n == 2 && eq(1, "scan")) { i2cScan(); return; }
+  if (n == 4 && eq(1, "pot") && eq(2, "log") && (eq(3, "on") || eq(3, "off"))) {
+    potLogEnabled = eq(3, "on");
+    Serial.printf("[dsp-pot] live log %s\n", potLogEnabled ? "on" : "off");
+    return;
+  }
+  if (n == 2 && eq(1, "i2ctest")) { i2cTest(); return; }
+  if (n == 3 && eq(1, "dac") && eq(2, "init")) { dacReinit(); return; }
   // Always allow the safety stop, even if a rate change invalidated the tuning.
   if (n == 3 && eq(1, "tone") && eq(2, "off")) {
     toneHz = 0;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- `tpa3126` branch: the PCM5122 now uses a software open-drain I2C master (`soft_i2c`, 50 kHz) with bus recovery, per-ACK checks and three retries per write. On this PCB the ESP32 I2C peripheral timed out on data transfers and then held the bus itself. DAC setup failures now report the register, the I2C error and the byte/bit/line state.
+- Added `dsp scan`, `dsp i2ctest` and `dsp dac init` serial diagnostics for PCM5122 bus bring-up.
+- Bench (2026-11-10): after reflowing and cleaning U2, the PCM5122 configured at boot and the amplifier sequenced to `playing` with no fault. Documented the board power-up order and the SCL/I2S routing proximity in `docs/tpa3126-board.md`.
+
 - `tpa3126` branch: dedicated firmware for the TPA3126 + PCM5122 PCB. The pin map comes from the KiCad netlist of 2026-10-23: PCM5122 SCL moves to GPIO19, the volume pot to GPIO34 (provisional 80–2700 raw endpoints), and the mode button to GPIO22. The low-battery LED and INA236 are removed, and the status LEDs are assumed active-high.
 - Added `amp_control`, which sequences PCM5122 XSMT (GPIO18) and TPA3126 SDZ (GPIO27) / MUTE (GPIO23) as the schematic requires. It latches TPA3126 FAULTZ (GPIO35) faults with no automatic retry, and adds `amp` / `amp clear` serial commands. An `esp_restart()` shutdown handler mutes and disables the amplifier on every software restart path.
 - Added a DSP output gate so the master level stays at zero until the amplifier is unmuted, then ramps up over 20 ms.
