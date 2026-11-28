@@ -116,8 +116,10 @@ Do these with **no speakers connected** (or dummy loads) first.
 9. TPA3126 FAULTZ reads LOW while SDZ is low on this board (observed
    2026-11-10). The firmware ignores it until SDZ has been high for 100 ms; with
    the amplifier enabled, FAULTZ stayed high and no fault latched.
-10. JP1: open = tweeter series capacitor C21 in circuit (two-way, default DSP
-    crossover 2400 Hz). Linked = stereo bypass; set a full-range DSP configuration
+10. JP1: open = tweeter series capacitor C21 (47 µF) in circuit (two-way, default
+    DSP `rew` preset: 3500 Hz LR4). With a 4 Ω tweeter C21 is a first-order
+    high-pass near 850 Hz, which shifts the tweeter phase at the crossover;
+    re-measure the alignment on this board. Linked = stereo bypass; set a full-range DSP configuration
     before using it, as the firmware cannot detect JP1.
 
 ## Bench results (2026-11-10)

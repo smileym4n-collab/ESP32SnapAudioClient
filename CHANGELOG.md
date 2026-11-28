@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `tpa3126` branch: ported the DSP engine from ESP32BTAudioClient. The default is now the `rew` preset: 3500 Hz LR4 crossover, 75 Hz BW4 woofer subsonic high-pass and a 0.04167 ms (2-sample) tweeter delay. The earlier 2400 Hz LR4 tuning is kept as the `original` preset; `dsp preset rew|original` switches between them with a fade.
+- Added independent per-branch high-pass and low-pass filters (`dsp high|low hpf|lpf <Hz> [lr2|bw2|lr4|bw4]`, `off`), `dsp <output> delayus <µs>`, `dsp defaults all` and eight PEQ slots per branch (was six).
+- Added automatic headroom: a common input attenuation equal to the largest steady-state boost of either branch.
+- DSP settings are now schema 2 (612 bytes, both presets). A saved schema-1 configuration is migrated into the `original` preset.
+
 - `tpa3126` branch: the PCM5122 now uses a software open-drain I2C master (`soft_i2c`, 50 kHz) with bus recovery, per-ACK checks and three retries per write. On this PCB the ESP32 I2C peripheral timed out on data transfers and then held the bus itself. DAC setup failures now report the register, the I2C error and the byte/bit/line state.
 - Added `dsp scan`, `dsp i2ctest` and `dsp dac init` serial diagnostics for PCM5122 bus bring-up.
 - Bench (2026-11-10): after reflowing and cleaning U2, the PCM5122 configured at boot and the amplifier sequenced to `playing` with no fault. Documented the board power-up order and the SCL/I2S routing proximity in `docs/tpa3126-board.md`.

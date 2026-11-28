@@ -64,7 +64,9 @@ TPA3126 + PCM5122 PCB (KiCad `Kicadprojects/TPA3126`, schematic 2026-10-23):
 
 No MCLK line is used: PCM5122 SCK is grounded and its PLL runs from BCK.
 PCM5122 left drives the tweeter (J17) and right drives the woofer (J16); the DSP
-default HIGH = LEFT matches this. The INA236 and low-battery LED are not fitted.
+default HIGH = LEFT matches this. The DSP boots the `rew` preset (3500 Hz LR4,
+75 Hz woofer subsonic, 2-sample tweeter delay); see the
+[EQ/DSP operator guide](docs/eq-dsp-operator-guide.md). The INA236 and low-battery LED are not fitted.
 If the front-panel LEDs are common-anode, set the `*_ACTIVE_HIGH` flags in
 `board_config.h` to `false`.
 

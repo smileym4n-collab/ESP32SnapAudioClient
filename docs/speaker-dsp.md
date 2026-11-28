@@ -94,11 +94,28 @@ position and applied master gain for bench verification.
 
 ## Defaults and gain handling
 
-- LR4 crossover: 2400 Hz, two Butterworth Q=1/sqrt(2) biquads per branch.
+The engine is shared with ESP32BTAudioClient (`audio_dsp`). Each branch has its
+own high-pass and low-pass (`off`, `lr2`, `bw2`, `lr4` or `bw4`, independent
+frequencies), eight PEQ slots, trim, polarity, mute and delay. Two complete
+tunings (presets) are stored; `dsp preset rew|original` switches between them
+with the 10 ms fade described below.
+
+| | `rew` (default at boot) | `original` |
+| --- | --- | --- |
+| HIGH (tweeter) | HPF 3500 Hz LR4, 0 dB, 0.04167 ms delay (2 samples at 44.1/48 kHz), normal | HPF 2400 Hz LR4, 0 dB, no delay, normal |
+| LOW (woofer) | LPF 3500 Hz LR4, HPF 75 Hz BW4 (subsonic), 0 dB, no delay, normal | LPF 2400 Hz LR4, 0 dB, no delay, normal |
+| PEQ | 8 per branch, all bypassed | 8 per branch, all bypassed |
+
+The `rew` preset came from REW measurements of a Sony two-way speaker on the
+BluetoothClassD board, which drives the tweeter with no series capacitor. The
+tweeter delay is there because that woofer's sound arrived later. On this board
+JP1 open puts C21 (47 µF) in series with the tweeter: with a 4 Ω tweeter that is
+a first-order high-pass near 850 Hz, adding about 14° of phase lead (≈11 µs) and
+0.25 dB loss at 3.5 kHz. Re-measure with REW on this board and adjust the delay,
+trims and crossover before relying on the preset.
+
 - HIGH → PCM5122 LEFT; LOW → PCM5122 RIGHT.
-- HIGH/LOW trims 0 dB; both unmuted, normal polarity, zero delay.
-- Six PEQ slots per branch, all bypassed (stored definition: peak, 1000 Hz,
-  Q=0.70710678, 0 dB).
+- PEQ stored definition: peak, 1000 Hz, Q=0.70710678, 0 dB, bypassed.
 - Master 0 dB with ADC disabled; an enabled pot starts muted pending its reading.
 - Tone off on every boot; default command level −30 dBFS.
 
@@ -111,9 +128,13 @@ replaces that programme input and therefore bypasses upstream source volume.
 
 DSP filtering uses floating point, preserving headroom between sections. Final
 PCM conversion saturates to −32768…32767 and counts clipped samples in status.
-There is no limiter, automatic headroom reduction, or acoustic driver protection.
-Positive trims and overlapping PEQ boosts can clip; attenuate the master and/or
-trims and check the clip counter. Saturation prevents integer wraparound but
+Automatic headroom: after every change the firmware computes each branch's peak
+steady-state gain (filters, PEQ and trim) over 10 Hz–0.49 × Fs and at every PEQ
+centre. If either peak exceeds 0 dB, the shared input is turned down by that
+amount, equally for both branches so their balance is unchanged. `dsp status`
+and each command reply show it. This is a steady-state bound, not a limiter or
+acoustic driver protection: filter transients can still saturate, so check the
+clip counter. Saturation prevents integer wraparound but
 clipped HIGH output can still be harmful. The provisional crossover alone does
 not establish safe drive levels for an unmeasured tweeter.
 
@@ -127,32 +148,38 @@ local echo and send-on-Enter; restart the monitor after updating the project.
 Only one monitor may hold the serial port at a time. Commands are lowercase and finish
 with CR or LF. Existing `b`, `s`, `t`, `?` and help shortcuts continue to work
 outside DSP lines. Maximum DSP line length is 191 characters; overflow is discarded.
-`<output>` means `high` or `low`; `<slot>` is an integer 1–6.
+`<output>` means `high` or `low`; `<slot>` is an integer 1–8. Edits apply to the active preset.
 
 | Command | Effect / range |
 | --- | --- |
 | `dsp help` | Show command summary |
 | `dsp status` | Desired settings, pending state, source/route, requested/applied Fs, coefficient validity, mapping, master target/ADC, every PEQ, mutes, polarity, delays/samples, DAC state, tone, clip counter and block timing |
 | `dsp dac` | Read back PCM5122 PLL/divider and mute/format/volume settings plus detected clock, analogue mute, XSMUTE, short, boot and power-state monitors over I2C |
-| `dsp crossover <Hz>` | 100…0.45 × Fs; LR4 remains mandatory |
+| `dsp preset` | List presets and show the active one |
+| `dsp preset rew` / `original` | Switch the active preset (faded) |
+| `dsp <output> hpf <Hz> [lr2\|bw2\|lr4\|bw4]` | High-pass for that branch, 20…0.45 × Fs; keeps the type if omitted (LR4 if it was off) |
+| `dsp <output> lpf <Hz> [lr2\|bw2\|lr4\|bw4]` | Low-pass for that branch; a branch's high-pass must be below its low-pass |
+| `dsp <output> hpf off` / `lpf off` | Remove that filter |
+| `dsp crossover <Hz>` | Shortcut: HIGH high-pass and LOW low-pass to the same frequency (LR4 if they were off) |
 | `dsp map high-left` | HIGH=LEFT, LOW=RIGHT |
 | `dsp map high-right` | HIGH=RIGHT, LOW=LEFT |
 | `dsp master <dB>` | −80…0; −80=mute; available only with ADC disabled |
 | `dsp <output> gain <dB>` | −24…+6 |
 | `dsp <output> mute on` / `off` | Mute/unmute that semantic output |
 | `dsp <output> polarity normal` / `invert` | Set polarity |
-| `dsp <output> delay <ms>` | 0…10 ms, rounded to the nearest sample; status shows sample count |
+| `dsp <output> delay <ms>` / `delayus <µs>` | 0…10 ms, rounded to the nearest sample; status shows samples and µs applied |
 | `dsp <output> peq <slot> peak <Hz> <Q> <dB>` | Define and enable peaking EQ |
 | `dsp <output> peq <slot> lowshelf <Hz> <Q> <dB>` | Define and enable low shelf |
 | `dsp <output> peq <slot> highshelf <Hz> <Q> <dB>` | Define and enable high shelf |
 | `dsp <output> peq <slot> notch <Hz> <Q>` | Define and enable notch |
 | `dsp <output> peq <slot> on` / `off` | Enable / bypass existing definition |
 | `dsp <output> peq <slot> clear` | Reset one slot to bypassed flat default |
-| `dsp <output> peq clear` | Reset all six slots for that output |
+| `dsp <output> peq clear` | Reset all eight slots for that output |
 | `dsp tone <Hz> [dBFS]` | Replace mono programme input; omitted level is −30 dBFS |
 | `dsp tone off` | Fade back to normal programme input |
-| `dsp defaults` | Restore all DSP defaults in RAM and turn tone off |
-| `dsp save` | Save the complete current configuration, excluding tone |
+| `dsp defaults` | Reset the active preset to its defaults in RAM and turn tone off |
+| `dsp defaults all` | Reset both presets and select `rew` |
+| `dsp save` | Save both presets and the active preset, excluding tone |
 
 PEQ frequency: 20…0.45 × Fs; Q: 0.1…20; gain: −24…+12 dB. Bypassed definitions
 are also validated. Tone frequency: 20…0.45 × Fs; level: −80…−12 dBFS. Numbers must
@@ -170,10 +197,13 @@ change, without resetting filters. Existing queued I2S audio adds control latenc
 
 ## Persistence and startup
 
-The existing Arduino `Preferences` mechanism stores one 232-byte blob in namespace
-`speaker-dsp`, key `config`, schema 1. Size, schema, finite ranges, enums and generated
-coefficients are checked on boot. Missing/incompatible/invalid data selects complete
-defaults. Settings are shared by both sources; source-channel selection continues
+The existing Arduino `Preferences` mechanism stores one 612-byte blob in namespace
+`speaker-dsp`, key `config`, schema 2: both presets, the active preset and the shell
+master. Size, schema, finite ranges, enums and generated coefficients are checked on
+boot. Missing/incompatible/invalid data selects complete defaults. A 232-byte
+schema-1 blob from earlier firmware is migrated into the `original` preset
+(crossover, trims, delays, polarity, mutes, mapping and PEQ 1–6); `rew` gets its
+defaults. Run `dsp save` to write the migrated store. Settings are shared by both sources; source-channel selection continues
 to use its existing separate store. Tone frequency/level are outside the persisted
 structure. Neither shell edits nor pot movement writes flash. `dsp defaults` does
 not erase the saved configuration; only `dsp save` commits RAM settings. Pot
@@ -206,23 +236,26 @@ parameters do not.
 Run `python3 scripts/test_dsp.py` for dependency-free C++11 host tests with address
 and undefined-behaviour sanitizers. Tests exercise actual DSP code, the original
 channel-routing helper, shell parsing and mocked Preferences restore. They cover
-LR4 magnitude/phase over multiple crossover frequencies at 32/44.1/48/96 kHz;
-PEQ responses; semantic mapping; L/R source selection before DSP; averaging;
+LR4 magnitude/phase/flat sum over multiple crossover frequencies at 32/44.1/48/96 kHz
+including 3500 Hz; the 75 Hz BW4 subsonic; LR2/BW2; both preset defaults and the
+tweeter delay at 44.1/48 kHz; eight PEQ responses; automatic headroom; preset
+switching without transients; schema-1 migration; semantic mapping; L/R source selection before DSP; averaging;
 startup/rate mismatch zeros; delays/polarity/mutes; saturation; tone on/off;
 mailbox concurrency; invalid settings; defaults and tone exclusion from storage.
 There was no pre-existing automated test framework. Mocks do not establish real
 flash or DAC behaviour.
 
-The ESP32 engine occupies 884 internal static bytes. Its two 961-sample float delay
+The ESP32 engine occupies 1276 internal static bytes. Its two 961-sample float delay
 lines and 1025-point sine table occupy a separate 11788-byte workspace allocated
 once explicitly in PSRAM before source startup. There is no internal-heap fallback;
 allocation failure holds output at zero. Default zero-delay programme playback does
 not access the external sample buffers. The earlier all-static 12668-byte engine
 exhausted internal RAM and prevented the 8192-byte Snapcast receive task from being
-created on the user's board; this memory-placement fix preserves task/DMA sizes. Config is 232 bytes; each prepared bank is 360 bytes.
+created on the user's board; this memory-placement fix preserves task/DMA sizes. Config is 300 bytes per preset and the stored blob 612 bytes; each prepared bank is 524 bytes.
 The Snapcast routing buffer and processed output buffer each use 512 bytes of
-stack; existing gain-ramp scratch space is retained. Default processing runs four
-biquads/frame; all twelve enabled PEQs raise that to sixteen. Bypassed PEQs cost no
+stack; existing gain-ramp scratch space is retained. The default `rew` preset runs six
+biquads/frame (HIGH LR4, LOW LR4 + BW4); the maximum, both filters at fourth order
+and all sixteen PEQs enabled, is twenty-four. Bypassed PEQs cost no
 filter operations. Coefficients/trigonometry, ADC/I2C, flash and command parsing
 are outside the sample loop. The audio consumer uses acquire/release publication
 without locks or waits; it retains only the existing I2S write backpressure.
@@ -243,7 +276,7 @@ Build results and image size are recorded in `RELEASE-NOTES.md`.
    again with music ready; reject unexpected large pulses or broadband bursts.
 2. Start a continuous Snapcast or Bluetooth stream (digital silence is suitable).
    Tone generation only advances when source PCM arrives; it does not create a
-   new playback task. Run `dsp defaults`, `dsp map high-left`, `dsp master 0` with
+   new playback task. Run `dsp preset original`, `dsp defaults`, `dsp map high-left`, `dsp master 0` with
    the pot disabled, then `dsp status`. If the pot is enabled, set it to maximum
    and confirm masterTarget=0 dB. Confirm Fs=48000 for the values below, both trims
    0, both unmuted/normal, delays 0, all PEQs bypassed, and no coefficient/DAC fault.

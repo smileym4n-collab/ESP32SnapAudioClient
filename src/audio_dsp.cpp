@@ -3,6 +3,8 @@
 #include <cstring>
 
 namespace audio_dsp {
+const char *const kPresetNames[kPresets] = {"rew", "original"};
+
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 inline float clamp(float x, float lo, float hi) {
@@ -22,10 +24,34 @@ bool stable(const Biquad &c) {
       std::isfinite(c.a1) && std::isfinite(c.a2) && fabsf(c.a2) < 1 &&
       1 + c.a1 + c.a2 > 0 && 1 - c.a1 + c.a2 > 0;
 }
-Biquad crossover(float hz, unsigned rate, bool high) {
-  const double w = 2*kPi*hz/rate, c = cos(w), a = sin(w)/sqrt(2.0);
+// RBJ second-order high-pass / low-pass section with quality factor q.
+Biquad pass(double hz, unsigned rate, bool high, double q) {
+  const double w = 2*kPi*hz/rate, c = cos(w), a = sin(w)/(2*q);
   const double b = high ? (1+c)/2 : (1-c)/2;
   return normalized(b, high ? -2*b : 2*b, b, 1+a, -2*c, 1-a);
+}
+// Appends the sections for one high-pass or low-pass alignment.
+void addPass(PassType type, float hz, unsigned rate, bool high, Biquad *filters, unsigned &count) {
+  constexpr double kButterworth2 = 0.70710678118654752;
+  switch (type) {
+    case PassType::Off:
+      return;
+    case PassType::LR2:
+      filters[count++] = pass(hz, rate, high, 0.5);
+      return;
+    case PassType::BW2:
+      filters[count++] = pass(hz, rate, high, kButterworth2);
+      return;
+    case PassType::LR4:
+      filters[count++] = pass(hz, rate, high, kButterworth2);
+      filters[count++] = pass(hz, rate, high, kButterworth2);
+      return;
+    case PassType::BW4:
+      // Fourth-order Butterworth poles: Q = 1/(2 cos(pi/8)), 1/(2 cos(3 pi/8)).
+      filters[count++] = pass(hz, rate, high, 0.54119610014619698);
+      filters[count++] = pass(hz, rate, high, 1.30656296487637652);
+      return;
+  }
 }
 Biquad equalizer(const Peq &p, unsigned rate) {
   if (!p.enabled) return {};
@@ -52,20 +78,64 @@ Biquad equalizer(const Peq &p, unsigned rate) {
   }
   return {};
 }
+// |H(e^jw)| of a biquad cascade, single precision (runs on the ESP32 FPU).
+float cascadeMagnitude(const Biquad *filters, unsigned count, float hz, unsigned rate) {
+  const float w = float(2*kPi)*hz/float(rate);
+  const float c1 = cosf(w), s1 = sinf(w), c2 = cosf(2*w), s2 = sinf(2*w);
+  float magnitude = 1;
+  for (unsigned i = 0; i < count; ++i) {
+    const Biquad &b = filters[i];
+    const float nr = b.b0 + b.b1*c1 + b.b2*c2, ni = -(b.b1*s1 + b.b2*s2);
+    const float dr = 1 + b.a1*c1 + b.a2*c2, di = -(b.a1*s1 + b.a2*s2);
+    const float den = dr*dr + di*di;
+    magnitude *= den > 0 ? sqrtf((nr*nr + ni*ni)/den) : 0;
+  }
+  return magnitude;
 }
+bool validPass(PassType type) { return unsigned(type) <= unsigned(PassType::BW4); }
+}  // namespace
+
 float dbGain(float db) { return powf(10, db/20); }
+
+Config presetDefaults(unsigned preset) {
+  Config c;
+  OutputConfig &high = c.output[0], &low = c.output[1];
+  if (preset == 1) {
+    // "original": the first bench tuning, 2400 Hz LR4, no subsonic, no delay.
+    high.highpass = PassType::LR4; high.highpassHz = 2400;
+    low.lowpass = PassType::LR4; low.lowpassHz = 2400;
+    return c;
+  }
+  // "rew": REW-measured alignment. The woofer's acoustic centre is behind the
+  // tweeter's, so the tweeter is delayed (2 samples at 44.1 and 48 kHz). Measured
+  // with the original Sony tweeter; re-check after a driver change.
+  high.highpass = PassType::LR4; high.highpassHz = 3500;
+  high.delayMs = 0.04167f;
+  low.lowpass = PassType::LR4; low.lowpassHz = 3500;
+  low.highpass = PassType::BW4; low.highpassHz = 75;   // subsonic protection
+  return c;
+}
+
+Store storeDefaults() {
+  Store s;
+  for (unsigned i = 0; i < kPresets; ++i) s.presets[i] = presetDefaults(i);
+  return s;
+}
+
 bool validate(const Config &c, unsigned rate, const char *&error) {
   error = nullptr;
   if (rate < 32000 || rate > kMaxRate) error = "sample rate must be 32000..96000 Hz";
-  else if (c.schema != kSchema) error = "incompatible DSP schema";
-  else if (!inRange(c.crossoverHz, 100, rate*0.45f)) error = "crossover must be 100..0.45*Fs Hz";
-  else if (!inRange(c.masterDb, -80, 0)) error = "master must be -80..0 dB";
   else if (c.highRight > 1) error = "invalid output map";
   if (error) return false;
   for (const auto &o : c.output) {
     if (!inRange(o.gainDb, -24, 6)) error = "trim must be -24..+6 dB";
     else if (!inRange(o.delayMs, 0, 10)) error = "delay must be 0..10 ms";
     else if (o.inverted > 1 || o.muted > 1) error = "invalid polarity/mute";
+    else if (!validPass(o.highpass) || !validPass(o.lowpass)) error = "invalid filter type";
+    else if (!inRange(o.highpassHz, 20, rate*0.45f) || !inRange(o.lowpassHz, 20, rate*0.45f))
+      error = "high/low-pass frequency must be 20..0.45*Fs Hz";
+    else if (o.highpass != PassType::Off && o.lowpass != PassType::Off && o.highpassHz >= o.lowpassHz)
+      error = "high-pass frequency must be below the low-pass frequency";
     if (error) return false;
     for (const auto &p : o.peq) {
       if (unsigned(p.type) > unsigned(FilterType::Notch) || p.enabled > 1)
@@ -78,6 +148,33 @@ bool validate(const Config &c, unsigned rate, const char *&error) {
   }
   return true;
 }
+
+bool validate(const Store &s, unsigned rate, const char *&error) {
+  error = nullptr;
+  if (s.schema != kSchema) error = "incompatible DSP schema";
+  else if (s.active >= kPresets) error = "invalid active preset";
+  else if (!inRange(s.masterDb, -80, 0)) error = "master must be -80..0 dB";
+  if (error) return false;
+  for (const auto &preset : s.presets) if (!validate(preset, rate, error)) return false;
+  return true;
+}
+
+float peakGain(const Prepared &p, unsigned ch, const Config &c) {
+  if (p.gains[ch] == 0) return 0;
+  // Log-spaced grid from 10 Hz to 0.49*Fs, plus every enabled PEQ centre.
+  const float top = p.rate*0.49f;
+  constexpr unsigned kPoints = 240;
+  float peak = 0;
+  for (unsigned i = 0; i <= kPoints; ++i) {
+    const float hz = 10*powf(top/10, float(i)/kPoints);
+    peak = fmaxf(peak, cascadeMagnitude(p.filters[ch], p.filterCount[ch], hz, p.rate));
+  }
+  for (const auto &q : c.output[ch].peq) {
+    if (q.enabled) peak = fmaxf(peak, cascadeMagnitude(p.filters[ch], p.filterCount[ch], q.frequency, p.rate));
+  }
+  return peak*fabsf(p.gains[ch]);
+}
+
 bool prepare(const Config &c, unsigned rate, float toneHz, float toneDb,
              Prepared &out, const char *&error) {
   if (!validate(c, rate, error)) return false;
@@ -92,17 +189,22 @@ bool prepare(const Config &c, unsigned rate, float toneHz, float toneDb,
   out.toneGain = toneHz == 0 ? 0 : dbGain(toneDb);
   for (unsigned ch = 0; ch < 2; ++ch) {
     const auto &o = c.output[ch];
-    out.filters[ch][0] = out.filters[ch][1] = crossover(c.crossoverHz, rate, ch == 0);
+    unsigned &count = out.filterCount[ch];
+    addPass(o.highpass, o.highpassHz, rate, true, out.filters[ch], count);
+    addPass(o.lowpass, o.lowpassHz, rate, false, out.filters[ch], count);
     for (unsigned i = 0; i < kPeqSlots; ++i) {
-      if (o.peq[i].enabled) out.filters[ch][out.filterCount[ch]++] = equalizer(o.peq[i], rate);
+      if (o.peq[i].enabled) out.filters[ch][count++] = equalizer(o.peq[i], rate);
     }
-    for (const auto &b : out.filters[ch]) if (!stable(b)) {
+    for (unsigned i = 0; i < count; ++i) if (!stable(out.filters[ch][i])) {
       error = "unstable/non-finite coefficients";
       return false;
     }
     out.gains[ch] = o.muted ? 0 : dbGain(o.gainDb)*(o.inverted ? -1 : 1);
+    // Delay is rounded to whole samples at the actual operating rate.
     out.delays[ch] = unsigned(lroundf(o.delayMs*rate/1000));
   }
+  const float peak = fmaxf(peakGain(out, 0, c), peakGain(out, 1, c));
+  out.headroom = peak > 1.0001f ? 1/peak : 1;
   return true;
 }
 bool Engine::begin(Workspace *workspace) {
@@ -164,7 +266,7 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
       phase_ += active_.toneStep;
       if (phase_ >= 1024) phase_ -= 1024;
     }
-    mono *= master_;
+    mono *= master_*active_.headroom;
     float semantic[2];
     for (unsigned ch = 0; ch < 2; ++ch) {
       float x = mono;

@@ -4,25 +4,23 @@ This guide covers the runtime serial controls for the Mission 730 two-way DSP.
 Connect at 115200 baud, type each command in lowercase, and press Enter. Start
 with `dsp status` to inspect the complete active configuration.
 
-## Current verified configuration
+## Default configuration
 
-The most recent live serial status showed the following settings. The HTTP API
-confirms the unit is currently in Snapclient mode with source channel `left`, but
-does not expose DSP details.
+With no saved settings the firmware boots the `rew` preset. The HTTP API does not
+expose DSP details; use `dsp status`.
 
-| Setting | Current value |
+| Setting | Default |
 | --- | --- |
-| Source | Snapcast, LEFT source channel duplicated to mono |
-| Sample rate | 48 kHz |
-| Crossover | 2400 Hz, fourth-order Linkwitz-Riley (LR4) |
+| Preset | `rew` (the `original` preset is the earlier 2400 Hz LR4 tuning) |
+| HIGH (tweeter) | High-pass 3500 Hz LR4, no low-pass, 0 dB, normal polarity, 0.04167 ms delay (2 samples) |
+| LOW (woofer) | Low-pass 3500 Hz LR4, high-pass 75 Hz BW4 (subsonic), 0 dB, normal polarity, no delay |
 | Output mapping | HIGH to PCM5122 LEFT; LOW to PCM5122 RIGHT |
-| Master gain | 0 dB, controlled by serial shell because no pot is fitted |
-| HIGH output | 0 dB, unmuted, normal polarity, 0 ms delay |
-| LOW output | 0 dB, unmuted, normal polarity, 0 ms delay |
-| HIGH PEQ 1–6 | All bypassed; default definition 1000 Hz peak, Q 0.707, 0 dB |
-| LOW PEQ 1–6 | All bypassed; default definition 1000 Hz peak, Q 0.707, 0 dB |
+| Master gain | Owned by the volume pot |
+| HIGH / LOW PEQ 1–8 | All bypassed; default definition 1000 Hz peak, Q 0.707, 0 dB |
 | Test tone | Off |
-| Persistence | Defaults loaded because no valid `speaker-dsp` NVS setting exists |
+
+The `rew` values were measured on a different board and tweeter; re-measure on
+this board before relying on them (see [speaker-dsp.md](speaker-dsp.md)).
 
 Run `dsp status` again whenever there is doubt. `settings=NVS` means a saved
 configuration was loaded; `settings=RAM` means there are unsaved changes.
@@ -43,7 +41,9 @@ configuration was loaded; `settings=RAM` means there are unsaved changes.
    ```
 
 3. Listen or measure both branches. Check that the status clip count is not
-   increasing. Positive EQ and output gain consume headroom; there is no limiter.
+   increasing. Positive EQ and output gain are offset by automatic headroom (the
+   shared input is turned down by the largest steady-state boost); there is no
+   limiter, so transients can still clip.
 4. Continue editing in RAM. Only save after the complete setup is verified:
 
    ```text
@@ -57,15 +57,27 @@ is actually delivering audio.
 
 ## Crossover and output controls
 
-Change the mandatory LR4 crossover frequency:
+Select or list a preset (edits apply to the active preset):
 
 ```text
-dsp crossover 2200
+dsp preset
+dsp preset rew
+dsp preset original
 ```
 
-The allowed range is 100 Hz to 0.45 times the current sample rate. This changes
-both complementary branches together; independent crossover slopes are not
-available.
+Each branch has an independent high-pass and low-pass. Types are `lr2`, `bw2`,
+`lr4` and `bw4`; omit the type to keep the current one (LR4 if it was off):
+
+```text
+dsp high hpf 3200 lr4
+dsp low lpf 3200 lr4
+dsp low hpf 70 bw4
+dsp low hpf off
+```
+
+`dsp crossover 3200` sets the HIGH high-pass and LOW low-pass together. The range
+is 20 Hz to 0.45 times the current sample rate, and a branch's high-pass must be
+below its low-pass.
 
 Map the semantic driver outputs to the DAC channels:
 
@@ -83,15 +95,17 @@ dsp low mute off
 dsp high polarity invert
 dsp high polarity normal
 dsp low delay 0.35
+dsp high delayus 45
 ```
 
-Output gain accepts -24 to +6 dB. Delay accepts 0 to 10 ms and is rounded to the
-nearest sample. Use polarity and delay only after measuring acoustic phase and
+Output gain accepts -24 to +6 dB. Delay accepts 0 to 10 ms (`delay` in ms,
+`delayus` in µs) and is rounded to the nearest sample; one sample is 20.8 µs at
+48 kHz and 22.7 µs at 44.1 kHz. Use polarity and delay only after measuring acoustic phase and
 driver arrival time.
 
 ## Parametric EQ
 
-Each semantic output (`high` or `low`) has six independent PEQ slots. Defining a
+Each semantic output (`high` or `low`) has eight independent PEQ slots. Defining a
 filter also enables that slot.
 
 Peaking filter:
@@ -182,16 +196,19 @@ Show everything currently active:
 dsp status
 ```
 
-Save the complete configuration, excluding the test tone:
+Save both presets and the active preset, excluding the test tone:
 
 ```text
 dsp save
 ```
 
-Restore defaults in RAM without overwriting a previously saved configuration:
+Restore defaults in RAM without overwriting a previously saved configuration.
+`dsp defaults` resets the active preset; `dsp defaults all` resets both and
+selects `rew`:
 
 ```text
 dsp defaults
+dsp defaults all
 ```
 
 To make defaults persistent, run both commands:

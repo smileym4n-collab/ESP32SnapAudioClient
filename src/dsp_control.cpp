@@ -18,10 +18,14 @@
 namespace dsp_control {
 namespace {
 using namespace audio_dsp;
+constexpr char kPrefsNamespace[] = "speaker-dsp";
+constexpr char kPrefsKey[] = "config";
 Engine engine;
 Workspace *workspace = nullptr;
 bool workspaceOkay = false;
-Config config;
+Store store;
+Config &config() { return store.presets[store.active]; }
+float appliedHeadroom = 1;
 std::atomic<unsigned> requestedRate{48000}, route{0};
 std::atomic<bool> validFormat{true}, started{false};
 std::atomic<uint32_t> maxBlockUs{0};
@@ -40,6 +44,39 @@ int lastPotReportRaw = -1;
 bool potLogEnabled = true;
 const char *configState = "defaults";
 const char *types[] = {"peak", "lowshelf", "highshelf", "notch"};
+const char *passTypes[] = {"off", "lr2", "bw2", "lr4", "bw4"};
+
+// Schema 1 (firmware before presets): one 2400 Hz LR4 config, 6 PEQ slots.
+struct LegacyOutputV1 {
+  float gainDb, delayMs;
+  uint8_t inverted, muted, reserved[2];
+  Peq peq[6];
+};
+struct LegacyConfigV1 {
+  uint32_t schema;
+  float crossoverHz, masterDb;
+  uint8_t highRight, reserved[3];
+  LegacyOutputV1 output[2];
+};
+static_assert(sizeof(LegacyConfigV1) == 232, "schema 1 blob layout");
+
+// A saved schema-1 tuning becomes the "original" preset; "rew" gets defaults.
+Store migrate(const LegacyConfigV1 &old) {
+  Store s = storeDefaults();
+  Config &c = s.presets[1];
+  c.highRight = old.highRight;
+  c.output[0].highpassHz = old.crossoverHz;
+  c.output[1].lowpassHz = old.crossoverHz;
+  for (unsigned ch = 0; ch < 2; ++ch) {
+    c.output[ch].gainDb = old.output[ch].gainDb;
+    c.output[ch].delayMs = old.output[ch].delayMs;
+    c.output[ch].inverted = old.output[ch].inverted;
+    c.output[ch].muted = old.output[ch].muted;
+    for (unsigned i = 0; i < 6; ++i) c.output[ch].peq[i] = old.output[ch].peq[i];
+  }
+  s.masterDb = old.masterDb;
+  return s;
+}
 
 int lastI2cError = 0;
 int lastI2cRegister = -1;
@@ -162,7 +199,7 @@ void dacStatus() {
       static_cast<unsigned>(power & 0x0F), dacPowerStateName(power));
 }
 void masterUpdate() {
-  if (!potEnabled) masterDb = config.masterDb;
+  if (!potEnabled) masterDb = store.masterDb;
   engine.setMaster((!outputGateOpen || masterDb <= -80) ? 0 : dbGain(masterDb));
 }
 const char *i2cErrorName(int error) {
@@ -254,23 +291,30 @@ void hardwareBegin() {
 }
 void status() {
   const unsigned rate = requestedRate.load();
-  Serial.printf("[dsp] schema=%u source=%s routing=%s Fs=%u appliedFs=%u format=%s settings=%s unsaved=%s pending=%s\n",
-      kSchema, bluetooth ? "Bluetooth" : "Snapcast", bluetooth ? "0.5L+0.5R" :
+  const Config &c = config();
+  Serial.printf("[dsp] schema=%u preset=%s source=%s routing=%s Fs=%u appliedFs=%u format=%s settings=%s unsaved=%s pending=%s\n",
+      kSchema, kPresetNames[store.active], bluetooth ? "Bluetooth" : "Snapcast", bluetooth ? "0.5L+0.5R" :
       (route.load() == 1 ? "LEFT -> mono" : route.load() == 2 ? "RIGHT -> mono" : "stereo -> 0.5L+0.5R"),
       rate, engine.appliedRate(), validFormat.load() ? "stereo16" : "unsupported: ZERO", configState,
       unsaved ? "yes" : "no", (dirty || engine.pending()) ? "yes" : "no");
-  Serial.printf("[dsp] LR4 Fc=%.1f Hz HIGH=%s LOW=%s masterTarget=%.2f dB control=%s ADC=%d filtered=%.1f\n",
-      config.crossoverHz, config.highRight ? "RIGHT" : "LEFT", config.highRight ? "LEFT" : "RIGHT",
-      masterDb, potEnabled ? "pot" : "shell", adcRaw, potFiltered);
-  Serial.printf("[dsp] I2C=%s DAC=%s coefficients=%s outputStarted=%s stop=%s tone=%.1f Hz %.1f dBFS (never saved) clips=%lu max128FrameBlock=%lu us engine=%u bytes\n",
+  Serial.printf("[dsp] HIGH=%s LOW=%s masterTarget=%.2f dB control=%s ADC=%d filtered=%.1f gate=%s headroom=%.2f dB\n",
+      c.highRight ? "RIGHT" : "LEFT", c.highRight ? "LEFT" : "RIGHT",
+      masterDb, potEnabled ? "pot" : "shell", adcRaw, potFiltered, outputGateOpen ? "open" : "closed",
+      20*log10f(appliedHeadroom));
+  Serial.printf("[dsp] I2C=%s DAC=%s coefficients=%s outputStarted=%s stop=%s ready=%s tone=%.1f Hz %.1f dBFS (never saved)\n",
       dacConfigured ? "configured" : "disabled", !dacOkay ? "FAULT/ZERO" : dacMuted ? "muted" : "released",
-      preparedValid ? "valid" : "INVALID/ZERO", started.load() ? "yes" : "no", stopped ? "yes" : "no", toneHz, toneDb,
+      preparedValid ? "valid" : "INVALID/ZERO", started.load() ? "yes" : "no", stopped ? "yes" : "no",
+      outputReadyState ? "yes" : "no", toneHz, toneDb);
+  Serial.printf("[dsp] clips=%lu max128FrameBlock=%lu us engine=%u bytes\n",
       (unsigned long)engine.clipped(), (unsigned long)maxBlockUs.load(), unsigned(sizeof(engine)));
   for (unsigned ch = 0; ch < 2; ++ch) {
-    const auto &o = config.output[ch];
-    Serial.printf("[dsp] %s gain=%.2f dB mute=%s polarity=%s delay=%.3f ms (%lu samples)\n",
-        ch == 0 ? "HIGH" : "LOW", o.gainDb, o.muted ? "on" : "off", o.inverted ? "invert" : "normal",
-        o.delayMs, (unsigned long)lroundf(o.delayMs*rate/1000));
+    const auto &o = c.output[ch];
+    const long samples = lroundf(o.delayMs*rate/1000);
+    Serial.printf("[dsp] %s hpf=%s %.1f Hz lpf=%s %.1f Hz gain=%.2f dB mute=%s polarity=%s "
+                  "delay=%.5f ms -> %ld samples (%.2f us at %u Hz)\n",
+        ch == 0 ? "HIGH" : "LOW", passTypes[unsigned(o.highpass)], o.highpassHz,
+        passTypes[unsigned(o.lowpass)], o.lowpassHz, o.gainDb, o.muted ? "on" : "off",
+        o.inverted ? "invert" : "normal", o.delayMs, samples, samples*1e6f/rate, rate);
     for (unsigned i = 0; i < kPeqSlots; ++i) {
       const auto &p = o.peq[i];
       Serial.printf("  peq %u %s %s %.1f Hz Q=%.3f gain=%.2f dB\n", i+1,
@@ -371,13 +415,16 @@ void dacReinit() {
   }
 }
 void help() {
-  Serial.println("dsp status | dac | dac init | scan | i2ctest | help | crossover <Hz> | map high-left|high-right");
-  Serial.println("dsp master <-80..0 dB> (only with ADC disabled; -80=mute)");
-  Serial.println("dsp high|low gain <dB> | mute on|off | polarity normal|invert | delay <ms>");
-  Serial.println("dsp high|low peq <1..6> peak|lowshelf|highshelf <Hz> <Q> <dB>");
-  Serial.println("dsp high|low peq <1..6> notch <Hz> <Q>");
-  Serial.println("dsp high|low peq <1..6> on|off|clear | peq clear");
-  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | defaults | save");
+  Serial.println("dsp status | dac | dac init | scan | i2ctest | help | save | defaults [all]");
+  Serial.println("dsp preset | preset rew|original    (switch tuning; both are saved by 'dsp save')");
+  Serial.println("dsp crossover <Hz>    (sets HIGH hpf and LOW lpf together) | map high-left|high-right");
+  Serial.println("dsp high|low hpf|lpf <Hz> [lr2|bw2|lr4|bw4] | hpf|lpf off");
+  Serial.println("dsp master <-80..0 dB> (only with the volume pot disabled; -80=mute)");
+  Serial.println("dsp high|low gain <dB> | mute on|off | polarity normal|invert | delay <ms> | delayus <us>");
+  Serial.println("dsp high|low peq <1..8> peak|lowshelf|highshelf <Hz> <Q> <dB>");
+  Serial.println("dsp high|low peq <1..8> notch <Hz> <Q>");
+  Serial.println("dsp high|low peq <1..8> on|off|clear | peq clear");
+  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off");
 }
 bool number(const char *s, float &value) {
   if (!s || !*s) return false;
@@ -403,19 +450,30 @@ void begin(bool isBluetooth) {
   Serial.printf("[dsp] workspace=%s bytes=%u internal-engine=%u bytes\n",
       workspaceOkay ? "ready (PSRAM on ESP32)" : "FAILED/output ZERO",
       unsigned(sizeof(Workspace)), unsigned(sizeof(engine)));
-  config = Config{};
+  store = storeDefaults();
   configState = "defaults (missing/invalid NVS)";
   Preferences prefs;
-  Config stored;
-  Prepared restored;
-  const char *error = nullptr;
-  if (prefs.begin("speaker-dsp", true)) {
-    if (prefs.getBytesLength("config") == sizeof(Config) &&
-        prefs.getBytes("config", &stored, sizeof(stored)) == sizeof(stored) &&
-        prepare(stored, requestedRate.load(), 0, -30, restored, error)) {
-      config = stored;
-      configState = "NVS";
-    } else configState = "defaults (missing/invalid NVS)";
+  if (prefs.begin(kPrefsNamespace, true)) {
+    const size_t length = prefs.getBytesLength(kPrefsKey);
+    const char *error = nullptr;
+    if (length == sizeof(Store)) {
+      Store stored;
+      if (prefs.getBytes(kPrefsKey, &stored, sizeof(stored)) == sizeof(stored) &&
+          validate(stored, requestedRate.load(), error)) {
+        store = stored;
+        configState = "NVS";
+      }
+    } else if (length == sizeof(LegacyConfigV1)) {
+      LegacyConfigV1 legacy;
+      if (prefs.getBytes(kPrefsKey, &legacy, sizeof(legacy)) == sizeof(legacy) && legacy.schema == 1) {
+        const Store migrated = migrate(legacy);
+        if (validate(migrated, requestedRate.load(), error)) {
+          store = migrated;
+          configState = "migrated schema 1 -> 'original' preset (dsp save to keep)";
+          unsaved = true;
+        }
+      }
+    }
     prefs.end();
   }
   // Tone lives outside Config and is always off at boot.
@@ -449,8 +507,9 @@ void service() {
   if ((dirty || rate != compiledRate) && !engine.pending() && validFormat.load()) {
     Prepared prepared;
     const char *error = nullptr;
-    if (prepare(config, rate, toneHz, toneDb, prepared, error)) {
+    if (prepare(config(), rate, toneHz, toneDb, prepared, error)) {
       engine.publish(prepared);
+      appliedHeadroom = prepared.headroom;
       preparedValid = true;
       compiledRate = rate;
       dirty = false;
@@ -529,6 +588,12 @@ void command(char *line) {
   }
   if (n == 2 && eq(1, "i2ctest")) { i2cTest(); return; }
   if (n == 3 && eq(1, "dac") && eq(2, "init")) { dacReinit(); return; }
+  if (n == 2 && eq(1, "preset")) {
+    for (unsigned i = 0; i < kPresets; ++i) {
+      Serial.printf("[dsp] preset %s%s\n", kPresetNames[i], i == store.active ? " (active)" : "");
+    }
+    return;
+  }
   // Always allow the safety stop, even if a rate change invalidated the tuning.
   if (n == 3 && eq(1, "tone") && eq(2, "off")) {
     toneHz = 0;
@@ -538,24 +603,44 @@ void command(char *line) {
   }
   if (n == 2 && eq(1, "save")) {
     const char *error = nullptr;
-    if (!validate(config, requestedRate.load(), error)) { Serial.printf("[dsp] %s\n", error); return; }
+    if (!validate(store, requestedRate.load(), error)) { Serial.printf("[dsp] %s\n", error); return; }
     Preferences prefs;
-    bool saved = prefs.begin("speaker-dsp", false);
-    if (saved) { saved = prefs.putBytes("config", &config, sizeof(config)) == sizeof(config); prefs.end(); }
+    bool saved = prefs.begin(kPrefsNamespace, false);
+    if (saved) {
+      saved = prefs.putBytes(kPrefsKey, &store, sizeof(store)) == sizeof(store);
+      prefs.end();
+    }
     if (saved) { unsaved = false; configState = "NVS"; }
-    Serial.println(saved ? "[dsp] saved complete config (tone excluded)" : "[dsp] NVS save FAILED");
+    Serial.println(saved ? "[dsp] saved both presets and the active preset (tone excluded)" : "[dsp] NVS save FAILED");
     return;
   }
-  Config next = config;
+
+  Store next = store;
+  Config &c = next.presets[next.active];
   float nextTone = toneHz, nextLevel = toneDb;
   bool okay = false, toneOnly = false, masterOnly = false;
-  if (n == 2 && eq(1, "defaults")) { next = Config{}; nextTone = 0; okay = true; }
-  else if (n == 3 && eq(1, "crossover")) okay = number(tokens[2], next.crossoverHz);
-  else if (n == 3 && eq(1, "master")) {
-    if (potEnabled) { Serial.println("[dsp] master is owned by volume pot"); return; }
-    okay = number(tokens[2], next.masterDb); masterOnly = true;
+  if (n == 2 && eq(1, "defaults")) {
+    c = presetDefaults(next.active); nextTone = 0; okay = true;
+  } else if (n == 3 && eq(1, "defaults") && eq(2, "all")) {
+    const float master = next.masterDb;
+    next = storeDefaults(); next.masterDb = master; nextTone = 0; okay = true;
+  } else if (n == 3 && eq(1, "preset")) {
+    for (unsigned i = 0; i < kPresets; ++i) if (eq(2, kPresetNames[i])) { next.active = i; okay = true; }
+    if (!okay) { Serial.println("[dsp] unknown preset; use rew or original"); return; }
+  } else if (n == 3 && eq(1, "crossover")) {
+    float hz = 0;
+    okay = number(tokens[2], hz);
+    c.output[0].highpassHz = hz;
+    c.output[1].lowpassHz = hz;
+    if (c.output[0].highpass == PassType::Off) c.output[0].highpass = PassType::LR4;
+    if (c.output[1].lowpass == PassType::Off) c.output[1].lowpass = PassType::LR4;
+  } else if (n == 3 && eq(1, "master")) {
+    if (potEnabled) { Serial.println("[dsp] master is owned by the volume pot"); return; }
+    okay = number(tokens[2], next.masterDb);
+    masterOnly = true;
   } else if (n == 3 && eq(1, "map")) {
-    okay = eq(2, "high-left") || eq(2, "high-right"); next.highRight = eq(2, "high-right");
+    okay = eq(2, "high-left") || eq(2, "high-right");
+    c.highRight = eq(2, "high-right");
   } else if (eq(1, "tone")) {
     toneOnly = true;
     if (n == 3 || n == 4) {
@@ -563,26 +648,49 @@ void command(char *line) {
       okay = number(tokens[2], nextTone) && nextTone > 0 && (n == 3 || number(tokens[3], nextLevel));
     }
   } else if (eq(1, "high") || eq(1, "low")) {
-    auto &o = next.output[eq(1, "high") ? 0 : 1];
+    auto &o = c.output[eq(1, "high") ? 0 : 1];
     if (n == 4 && eq(2, "gain")) okay = number(tokens[3], o.gainDb);
     else if (n == 4 && eq(2, "delay")) okay = number(tokens[3], o.delayMs);
-    else if (n == 4 && eq(2, "mute")) { okay = eq(3, "on") || eq(3, "off"); o.muted = eq(3, "on"); }
-    else if (n == 4 && eq(2, "polarity")) { okay = eq(3, "normal") || eq(3, "invert"); o.inverted = eq(3, "invert"); }
-    else if (eq(2, "peq")) {
+    else if (n == 4 && eq(2, "delayus")) {
+      float us = 0;
+      okay = number(tokens[3], us);
+      o.delayMs = us/1000;
+    } else if (n == 4 && eq(2, "mute")) { okay = eq(3, "on") || eq(3, "off"); o.muted = eq(3, "on"); }
+    else if (n == 4 && eq(2, "polarity")) {
+      okay = eq(3, "normal") || eq(3, "invert");
+      o.inverted = eq(3, "invert");
+    } else if ((n == 4 || n == 5) && (eq(2, "hpf") || eq(2, "lpf"))) {
+      const bool high = eq(2, "hpf");
+      PassType &type = high ? o.highpass : o.lowpass;
+      float &hz = high ? o.highpassHz : o.lowpassHz;
+      if (n == 4 && eq(3, "off")) { type = PassType::Off; okay = true; }
+      else if (number(tokens[3], hz)) {
+        okay = true;
+        if (n == 5) {
+          okay = false;
+          for (unsigned i = 1; i < 5; ++i) if (eq(4, passTypes[i])) { type = PassType(i); okay = true; }
+        } else if (type == PassType::Off) {
+          type = PassType::LR4;
+        }
+      }
+    } else if (eq(2, "peq")) {
       if (n == 4 && eq(3, "clear")) { for (auto &p : o.peq) p = Peq{}; okay = true; }
       else if (n >= 5) {
         float slot;
         if (!number(tokens[3], slot) || slot < 1 || slot > kPeqSlots || floorf(slot) != slot) {
-          Serial.println("[dsp] PEQ slot must be integer 1..6"); return;
+          Serial.println("[dsp] PEQ slot must be integer 1..8");
+          return;
         }
-        auto &p = o.peq[unsigned(slot)-1];
+        auto &p = o.peq[unsigned(slot) - 1];
         if (n == 5 && eq(4, "clear")) { p = Peq{}; okay = true; }
         else if (n == 5 && (eq(4, "on") || eq(4, "off"))) { p.enabled = eq(4, "on"); okay = true; }
         else {
           for (unsigned type = 0; type < 4; ++type) if (eq(4, types[type])) {
             const bool notch = type == 3;
             if (n == (notch ? 7u : 8u)) {
-              p.type = FilterType(type); p.enabled = 1; p.gainDb = 0;
+              p.type = FilterType(type);
+              p.enabled = 1;
+              p.gainDb = 0;
               okay = number(tokens[5], p.frequency) && number(tokens[6], p.q) &&
                   (notch || number(tokens[7], p.gainDb));
             }
@@ -592,15 +700,22 @@ void command(char *line) {
     }
   }
   if (!okay) { Serial.println("[dsp] invalid command/number; use dsp help"); return; }
-  Prepared check;
   const char *error = nullptr;
-  if (!prepare(next, requestedRate.load(), nextTone, nextLevel, check, error)) {
-    Serial.printf("[dsp] %s\n", error); return;
+  Prepared check;
+  if (!validate(next, requestedRate.load(), error) ||
+      !prepare(next.presets[next.active], requestedRate.load(), nextTone, nextLevel, check, error)) {
+    Serial.printf("[dsp] %s\n", error);
+    return;
   }
-  config = next; toneHz = nextTone; toneDb = nextLevel;
+  store = next;
+  toneHz = nextTone;
+  toneDb = nextLevel;
   if (!toneOnly) { unsaved = true; configState = "RAM"; }
+  // Every coefficient change is exchanged at zero output: fade 10 ms, swap,
+  // clear filter state, fade 10 ms. Master changes only slew the gain.
   if (!masterOnly) dirty = true;
   masterUpdate();
-  Serial.println("[dsp] applied in RAM; dsp save persists settings, never tone");
+  Serial.printf("[dsp] applied to preset '%s' in RAM (headroom %.2f dB); dsp save persists\n",
+                kPresetNames[store.active], 20*log10f(check.headroom));
 }
 }  // namespace dsp_control
