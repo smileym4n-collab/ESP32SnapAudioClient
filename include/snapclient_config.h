@@ -52,7 +52,9 @@ static constexpr char SNAP_WIFI_PASSWORD[] = SNAP_WIFI_PASSWORD_SECRET;
 static constexpr uint32_t SNAP_WIFI_CONNECT_TIMEOUT_MS = 20000;
 static constexpr uint32_t SNAP_WIFI_RETRY_DELAY_MS = 500;
 static constexpr uint32_t SNAP_WIFI_MONITOR_INTERVAL_MS = 1000;
-static constexpr uint32_t SNAP_WIFI_STARTUP_RETRY_INTERVAL_MS = 30000;
+static constexpr uint32_t SNAP_WIFI_STARTUP_RETRY_INTERVAL_MS = 5000;
+// Minimum time between fresh WiFi.begin() calls after a refused attempt.
+static constexpr uint32_t SNAP_WIFI_REBEGIN_MIN_MS = 3000;
 // Consecutive 1 s Wi-Fi monitor checks that must fail before Snapclient mode
 // falls back to a full restart. Lets a brief link blip recover (the stack
 // auto-reconnects) instead of rebooting and dropping ~seconds of playback.
@@ -119,9 +121,12 @@ static constexpr uint8_t AUDIO_BITS_PER_SAMPLE = 16;
 static constexpr uint8_t AUDIO_CHANNELS = 2;
 
 // ---------- I2S / DMA tuning ----------
-// These are intentionally generous for the WROVER hardware and external DAC use.
-// The goal here is stable playback rather than minimum latency.
-static constexpr uint8_t I2S_DMA_BUFFER_COUNT = 24;
+// 8 x 1024 bytes = 43 ms at 48 kHz (46 ms at 44.1 kHz). Everything after the
+// DMA buffers (volume pot, DSP changes) is heard this much later, so 24 buffers
+// (128 ms) made the pot feel slow. The Snapclient queue upstream absorbs network jitter; these
+// only need to cover output-task scheduling, which has headroom since the
+// PSRAM workaround flags were removed.
+static constexpr uint8_t I2S_DMA_BUFFER_COUNT = 8;
 // Classic ESP32 I2S driver requires the DMA buffer size to stay within 8..1024.
 static constexpr uint16_t I2S_DMA_BUFFER_SIZE = 1024;
 // Bluetooth starts after the BT stack has allocated its task/heap, so keep its
@@ -133,25 +138,29 @@ static constexpr uint32_t AUDIO_UNMUTE_RAMP_MS = 35;
 static constexpr uint32_t AUDIO_MODE_CHANGE_MUTE_RAMP_MS = 35;
 
 // ---------- Buffering / stability ----------
-// Keep enough compressed Snapcast buffering for Wi-Fi jitter. With Opus this
-// holds several seconds of transport data without the RAM cost of PCM.
-static constexpr uint32_t SNAP_OUTPUT_QUEUE_BYTES = 131072;
-// Start once a useful compressed-audio cushion has accumulated.
-static constexpr uint8_t SNAP_OUTPUT_ACTIVATION_PERCENT = 20;
-// In steady state this compressed queue only holds about `buffer_ms` worth of
-// Opus (the server streams ~real-time, a few % of the queue), so rebuffer must
-// only fire on a genuine near-empty - not on the normal operating fill. Trip
-// it low (~0.4 s of audio) and resume just above the steady-state level so a
-// refill is a short blip, not the multi-second silence a high resume target
-// would force (the server can't hand over several seconds at once).
-static constexpr uint8_t SNAP_OUTPUT_REBUFFER_START_PERCENT = 5;
-// Resume output once the queue has climbed back just above steady state.
-static constexpr uint8_t SNAP_OUTPUT_REBUFFER_RESUME_PERCENT = 15;
+// Compressed Snapcast queue in PSRAM. Snapserver streams about `buffer_ms`
+// ahead: ~30 KB of Opus (~24 KB/s) but ~110 KB of FLAC (~110 KB/s), which
+// overflowed the earlier 128 KB queue. 512 KB holds several seconds of FLAC.
+// The percentages below are of this size; they keep the byte thresholds the
+// 128 KB queue used (26 KB start, ~5 KB low water, ~21 KB resume), so Opus
+// behaves as before.
+static constexpr uint32_t SNAP_OUTPUT_QUEUE_BYTES = 524288;
+// Start once a useful compressed-audio cushion has accumulated (26 KB).
+static constexpr uint8_t SNAP_OUTPUT_ACTIVATION_PERCENT = 5;
+// In steady state the queue only holds about `buffer_ms` worth of audio (the
+// server streams ~real-time), so rebuffer must only fire on a genuine
+// near-empty - not on the normal operating fill. Trip it low and resume just
+// above the Opus steady-state level so a refill is a short blip, not the
+// multi-second silence a high resume target would force.
+static constexpr uint8_t SNAP_OUTPUT_REBUFFER_START_PERCENT = 1;
+// Resume output once the queue has climbed back (~21 KB).
+static constexpr uint8_t SNAP_OUTPUT_REBUFFER_RESUME_PERCENT = 4;
 // Prefer a short refill pause over playing through an underrun as distortion.
 static constexpr bool SNAPCLIENT_REBUFFER_ENABLED = true;
-// Keep a little headroom for hot Spotify/librespot material and Snapclient's
-// Opus decode/resampler path so full-scale content does not crunch in the DAC path.
-static constexpr float SNAPCLIENT_OUTPUT_GAIN = 0.85f;
+// Snapclient volume factor after the decoder. Was 0.85 (-1.4 dB) to keep hot
+// material from crunching, but it sits after the decoder so it cannot prevent
+// decoder clipping, and the DSP limiter now catches overs before the DAC.
+static constexpr float SNAPCLIENT_OUTPUT_GAIN = 1.00f;
 // Final safety trim applied to the actual Snapclient PCM samples immediately
 // before they are handed to I2S. This does not affect Bluetooth mode.
 static constexpr float SNAPCLIENT_FINAL_PCM_GAIN = 1.00f;
@@ -159,9 +168,11 @@ static constexpr float SNAPCLIENT_FINAL_PCM_GAIN = 1.00f;
 // Bluetooth naming so chatty companion apps do not flash-write while playback
 // is trying to keep the Snapserver stream fed.
 static constexpr uint32_t SNAPCLIENT_CONTROL_SAVE_DEBOUNCE_MS = 1500;
-// Re-enable the Snapclient resampler, but only allow very small drift
-// corrections so the queue can stay centered without audible pitch wobble.
-static constexpr bool SNAPCLIENT_USE_RESAMPLER = true;
+// Snapclient resampler for clock-drift correction. Under evaluation: with it,
+// Opus decode + volume + resampler measured ~78% of core 1 at 48 kHz, leaving
+// no headroom (glitches, starved main loop). Off: the queue is kept centred by
+// the rebuffer/overflow logic instead, and multi-room sync can drift.
+static constexpr bool SNAPCLIENT_USE_RESAMPLER = false;
 static constexpr float SNAPCLIENT_MIN_PLAYBACK_FACTOR = 0.9990f;
 static constexpr float SNAPCLIENT_MAX_PLAYBACK_FACTOR = 1.0010f;
 static constexpr float SNAPCLIENT_UNITY_DEADBAND = 0.0002f;
@@ -170,7 +181,13 @@ static constexpr float SNAPCLIENT_UNITY_DEADBAND = 0.0002f;
 static constexpr int SNAPCLIENT_PROCESSING_LAG_MS = -172;
 // Adjust gently rather than chasing every update.
 static constexpr int SNAPCLIENT_SYNC_INTERVAL = 25;
-static constexpr uint32_t PSRAM_ALLOC_THRESHOLD_BYTES = 4096;
+// malloc() requests of at least this size go to PSRAM first. The SDK default
+// (4096) sent every smaller allocation (Snapclient chunks, strings, HTTP
+// buffers) to internal RAM, which ran down to 16 bytes free while streaming and
+// starved Wi-Fi (the stream stops arriving). At 256 about 28 KB stays free, and
+// core-1 load measured the same as at 4096. The Wi-Fi driver, DMA buffers and
+// task stacks request internal RAM explicitly, so they are unaffected.
+static constexpr uint32_t PSRAM_ALLOC_THRESHOLD_BYTES = 256;
 // ---------- Runtime ----------
 static constexpr uint32_t CPU_FREQ_MHZ = 240;
 static constexpr uint32_t SERIAL_BAUD = 115200;

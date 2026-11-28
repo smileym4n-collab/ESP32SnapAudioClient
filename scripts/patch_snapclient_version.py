@@ -16,7 +16,8 @@ def patch_snapclient_version(source=None, target=None, env=None):
     # settings handling calls setMute() even when only volume changed.
     # Finally, its message-body reader waits forever if TCP closes after a header
     # but before the advertised body is complete. Patch that wait so the normal
-    # fast-loop state machine can close the stale socket and reconnect.
+    # fast-loop state machine can close the stale socket and reconnect. And it
+    # never forwards the FLAC codec header to the decoder (see below).
     libdeps_dir = Path(env.subst("$PROJECT_LIBDEPS_DIR"))
     processor_path = (
         libdeps_dir
@@ -99,13 +100,23 @@ def patch_snapclient_version(source=None, target=None, env=None):
     elif new_read_data not in patched:
         raise RuntimeError("Snapclient message body wait block not found")
 
+    # FLAC (and Ogg) codec headers carry the stream header ("fLaC" +
+    # STREAMINFO); the decoder cannot start without it, but upstream leaves the
+    # write commented out.
+    old_ext_header = """    //p_snap_output->audioWrite((const uint8_t*)start, size);"""
+    new_ext_header = """    p_snap_output->audioWrite((const uint8_t*)start, size);"""
+    if old_ext_header in patched:
+        patched = patched.replace(old_ext_header, new_ext_header, 1)
+    elif new_ext_header not in patched:
+        raise RuntimeError("Snapclient FLAC codec header write not found")
+
     if patched == text:
         return
 
     processor_path.write_text(patched, encoding="utf-8")
     print(
         f"[snapclient-version] patched Snapserver client version={version} "
-        "volume-only mute handling, and incomplete-message reconnect"
+        "volume-only mute handling, incomplete-message reconnect and FLAC codec header"
     )
 
 

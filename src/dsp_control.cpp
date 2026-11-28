@@ -9,6 +9,7 @@
 #include <new>
 #ifdef ESP32
 #include <esp_heap_caps.h>
+#include "loop_watch.h"
 #endif
 #include "board_config.h"
 #ifdef ESP32
@@ -39,6 +40,10 @@ bool outputGateOpen = true, outputReadyState = false;
 float toneHz = 0, toneDb = -30, potFiltered = 0, masterDb = 0;
 int adcRaw = -1;
 uint32_t lastPotMs = 0;
+int potHistory[3] = {-1, -1, -1};  // last raw readings, for a median-of-3
+// Main-loop timing: the pot, DSP settings and the amplifier are all serviced from
+// the loop, so a slow loop shows up as laggy volume. Reported by 'dsp load'.
+uint32_t serviceCalls = 0, serviceMaxGapMs = 0, serviceLastMs = 0, serviceReportMs = 0;
 uint32_t lastPotReportMs = 0;
 int lastPotReportRaw = -1;
 bool potLogEnabled = true;
@@ -257,8 +262,41 @@ void hardwareBegin() {
     masterDb = -80;  // never start at full volume while awaiting first ADC read
   }
 }
+// Internal RAM is what Wi-Fi, Bluetooth and the network stacks allocate from;
+// when it runs out they fail quietly (dropped packets, stalled streams).
+void memoryReport() {
+#ifdef ESP32
+  Serial.printf("[dsp] internal RAM free=%u min=%u largest=%u bytes; PSRAM free=%u\n",
+      unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+      unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+      unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+      unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+#endif
+}
+
 // Average DSP time since the previous report, as a share of real time on one core.
 void loadReport() {
+  memoryReport();
+#ifdef ESP32
+  loop_watch::report();
+#endif
+  {
+    const uint32_t now = millis(), elapsed = now-serviceReportMs;
+    if (serviceCalls && elapsed) {
+      Serial.printf("[dsp] main loop: %.1f ms average, %lu ms longest gap over %.1f s (pot read every 20 ms)\n",
+          float(elapsed)/serviceCalls, static_cast<unsigned long>(serviceMaxGapMs), elapsed/1000.0f);
+    }
+    serviceCalls = 0; serviceMaxGapMs = 0; serviceReportMs = now;
+  }
+  {
+    // Loudest output sample since the last report: near 0 dBFS at full volume
+    // means the digital chain is maxed and any further loudness is analog.
+    const float peak = engine.takeOutputPeak();
+    if (peak > 0) {
+      Serial.printf("[dsp] output peak %.1f dBFS since the last report%s\n", 20*log10f(peak),
+                    peak > 1 ? " (over full scale: clipped)" : "");
+    }
+  }
   const uint32_t us = busyUs.exchange(0), frames = busyFrames.exchange(0);
   const unsigned rate = requestedRate.load();
   if (!frames || !rate) {
@@ -517,9 +555,10 @@ void begin(bool isBluetooth) {
   configState = "defaults (missing/invalid NVS)";
   Preferences prefs;
   if (prefs.begin(kPrefsNamespace, true)) {
-    static uint8_t blob[sizeof(Store)];
+    // Temporary: a static buffer here would hold internal RAM for the whole run.
     const size_t length = prefs.getBytesLength(kPrefsKey);
-    if (length > 0 && length <= sizeof(blob) && prefs.getBytes(kPrefsKey, blob, length) == length) {
+    uint8_t *blob = length > 0 && length <= sizeof(Store) ? static_cast<uint8_t *>(malloc(length)) : nullptr;
+    if (blob && prefs.getBytes(kPrefsKey, blob, length) == length) {
       switch (loadStore(blob, length, requestedRate.load(), store)) {
         case LoadResult::Loaded: configState = "NVS"; break;
         case LoadResult::Migrated:
@@ -529,6 +568,7 @@ void begin(bool isBluetooth) {
         case LoadResult::Invalid: break;
       }
     }
+    free(blob);
     prefs.end();
   }
   // Tone lives outside Config and is always off at boot.
@@ -559,6 +599,13 @@ void stop() {
   dacMuted = true;
 }
 void service() {
+  {
+    const uint32_t now = millis();
+    if (serviceLastMs && now-serviceLastMs > serviceMaxGapMs) serviceMaxGapMs = now-serviceLastMs;
+    serviceLastMs = now;
+    if (!serviceReportMs) serviceReportMs = now;
+    ++serviceCalls;
+  }
   if (!workspaceOkay) { outputReadyState = false; engine.setAllowed(false); return; }
   const unsigned rate = requestedRate.load();
   if ((dirty || rate != compiledRate) && !engine.pending() && validFormat.load()) {
@@ -585,7 +632,16 @@ void service() {
   if (potEnabled && millis()-lastPotMs >= 20) {
     lastPotMs = millis();
     adcRaw = analogRead(board_config::VOLUME_ADC_PIN);
-    potFiltered += 0.15f*(adcRaw-potFiltered);
+    // Median of the last three readings rejects a single-sample wiper dropout
+    // (a worn or dirty track reads 0 for one sample); an unplugged wiper still
+    // reads 0 continuously and mutes.
+    potHistory[0] = potHistory[1]; potHistory[1] = potHistory[2]; potHistory[2] = adcRaw;
+    if (potHistory[0] < 0) potHistory[0] = potHistory[1] = adcRaw;
+    const int a = potHistory[0], b = potHistory[1], c = potHistory[2];
+    const int median = a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+    // 0.5 per 20 ms settles in ~80 ms; the median already removes dropouts,
+    // and the 0.5 dB update hysteresis keeps ADC noise from chattering.
+    potFiltered += 0.5f*(median-potFiltered);
     const float position = fmaxf(0, fminf(1, (potFiltered-board_config::VOLUME_ADC_MIN)/
         (board_config::VOLUME_ADC_MAX-board_config::VOLUME_ADC_MIN)));
     const float db = position <= 0.02f ? -80 : board_config::VOLUME_MIN_DB*(1-position)/0.98f;

@@ -84,7 +84,7 @@ SDA/SCL must be configured together. Detected setup/unmute failures hold DSP at 
 Pot ADC configuration is 12-bit, 11 dB attenuation, 20 ms polling, exponential
 smoothing alpha 0.15, and 0.5 dB update hysteresis. Measure the usable raw endpoints
 and edit `VOLUME_ADC_MIN/MAX` (provisional 0/4095); these are not calibrated voltage
-endpoints. `VOLUME_MIN_DB` defaults to −60 dB. The bottom 2% mutes, the remaining
+endpoints. `VOLUME_MIN_DB` is −45 dB on the TPA3126 board. The bottom 2% mutes, the remaining
 travel maps linearly in dB (logarithmic amplitude), and the top 0.5% reaches 0 dB.
 The pot controls one common master target; it never changes driver trims. Ensure
 the wiper voltage stays within the ESP32 input limits and check both endpoints

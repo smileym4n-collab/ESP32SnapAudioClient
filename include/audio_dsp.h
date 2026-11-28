@@ -138,10 +138,13 @@ float peakGain(const Prepared &prepared, unsigned output, const Config &config);
 void loudnessBoost(const Prepared &prepared, float masterDb, float &bassDb, float &trebleDb);
 
 // Large sample storage is allocated once (in PSRAM where available) before audio
-// starts. Keep coefficients, filter states and atomics in internal RAM.
+// starts. Keep the active coefficients, filter states and atomics in internal
+// RAM. The mailbox (the next prepared bank) is only copied when settings change,
+// so it lives here too and costs no internal RAM on boards with PSRAM.
 struct Workspace {
   float delay[2][kDelaySamples] = {};
   float sine[1025] = {};
+  Prepared mailbox;
 };
 
 // Single producer (main loop) / single consumer (existing audio writer).
@@ -158,13 +161,16 @@ class Engine {
   unsigned appliedRate() const { return appliedRate_.load(std::memory_order_relaxed); }
   // Lowest limiter gain since the previous call (1 = no limiting), then reset.
   float takeLimiterMinGain() { return limiterMin_.exchange(1, std::memory_order_relaxed); }
+  // Largest output sample since the previous call (1 = digital full scale,
+  // before clipping, so >1 means overs), then reset.
+  float takeOutputPeak() { return outputPeak_.exchange(0, std::memory_order_relaxed); }
   // Current loudness boost in dB (bass) as applied by the audio writer.
   float loudnessBassDb() const { return loudBassDb_.load(std::memory_order_relaxed); }
  private:
   struct State { float z1 = 0, z2 = 0; };
-  Prepared mailbox_, active_;
+  Prepared active_;
   std::atomic<bool> pending_{false}, allowed_{false};
-  std::atomic<float> masterTarget_{1}, limiterMin_{1}, loudBassDb_{0};
+  std::atomic<float> masterTarget_{1}, limiterMin_{1}, loudBassDb_{0}, outputPeak_{0};
   std::atomic<uint32_t> clips_{0}, appliedRate_{0};
   State state_[2][kMaxFilters];
   State bassState_[4];

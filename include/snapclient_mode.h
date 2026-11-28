@@ -13,6 +13,7 @@
 #include "audio_output_controller.h"
 #include "battery_monitor.h"
 #include "project_snap_output.h"
+#include "snap_stream_decoder.h"
 #include "power_source.h"
 #include "snapclient_time_sync.h"
 #include "runtime_mode.h"
@@ -67,7 +68,7 @@ class SnapclientMode : public RuntimeMode {
   BatteryMonitor batteryMonitor_;
   WebServer controlServer_;
   AudioProbeStream pcmProbe_;
-  audio_tools::OpusAudioDecoder codec_;
+  SnapStreamDecoder codec_;  // Opus or FLAC, chosen per stream
   ProjectSnapOutput snapOutput_;
   std::unique_ptr<ProjectSnapProcessorRTOS> snapProcessor_;
   snap_arduino::SnapClient snapClient_;

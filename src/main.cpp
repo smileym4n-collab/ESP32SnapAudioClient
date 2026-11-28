@@ -31,6 +31,7 @@
 #include "amp_control.h"
 #include "bluetooth_mode.h"
 #include "dsp_control.h"
+#include "loop_watch.h"
 #include "boot_mode_selector.h"
 #include "board_config.h"
 #include "mode_led_controller.h"
@@ -67,6 +68,7 @@ void setup() {
   // Hold the amplifier in shutdown, muted, with the DAC hardware-muted before
   // anything else runs.
   amp_control::earlyBegin();
+  loop_watch::begin();
   Serial.begin(app_config::SERIAL_BAUD);
   delay(200);
 
@@ -77,7 +79,8 @@ void setup() {
   Serial.printf("[version] %s\n", app_config::FIRMWARE_VERSION);
   Serial.printf("[target] %s board=%s\n", app_config::TARGET_MODULE,
                 board_config::BOARD_NAME);
-  Serial.printf("[cpu] %u MHz\n", getCpuFrequencyMhz());
+  Serial.printf("[cpu] %u MHz, chip %s rev %u\n", getCpuFrequencyMhz(), ESP.getChipModel(),
+                static_cast<unsigned>(ESP.getChipRevision()));
   configurePsramAllocator();
 
   const auto selectedMode = detectOperatingMode();
@@ -108,18 +111,24 @@ void setup() {
 }
 
 void loop() {
+  loop_watch::stage("led");
   if (gActiveMode != nullptr) {
     gModeLed.setBluetoothClientConnected(gActiveMode->bluetoothClientConnected());
     gModeLed.setWifiConnected(gActiveMode->wifiConnected());
     gModeLed.setLowBatteryWarningActive(gActiveMode->lowBatteryWarningActive());
   }
   gModeLed.update();
+  loop_watch::stage("serial/button");
   gModeSwitch.update();
+  loop_watch::stage("dsp");
   dsp_control::service();
+  loop_watch::stage("amp");
   amp_control::service();
+  loop_watch::stage("supply");
   supply_monitor::update();
 
   if (gActiveMode != nullptr) {
+    loop_watch::stage("mode");
     gActiveMode->loop();
   } else {
     delay(100);

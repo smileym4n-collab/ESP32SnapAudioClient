@@ -349,7 +349,7 @@ bool Engine::begin(Workspace *workspace) {
 }
 bool Engine::publish(const Prepared &p) {
   if (!workspace_ || pending_.load(std::memory_order_acquire)) return false;
-  mailbox_ = p;
+  workspace_->mailbox = p;
   pending_.store(true, std::memory_order_release);
   return true;
 }
@@ -393,7 +393,7 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
   auto &sine = workspace_->sine;
   bool changing = pending_.load(std::memory_order_acquire);
   if (changing && envelope_ == 0) {
-    active_ = mailbox_;
+    active_ = workspace_->mailbox;
     pending_.store(false, std::memory_order_release);
     reset();
     appliedRate_.store(active_.rate, std::memory_order_relaxed);
@@ -424,7 +424,7 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
     loudBassDb_.store(0, std::memory_order_relaxed);
   }
   uint32_t clips = 0;
-  float limitMin = 1;
+  float limitMin = 1, blockPeak = 0;
   for (size_t i = 0; i < frames; ++i) {
     envelope_ = clamp(envelope_ + (changing ? -step : step), 0, 1);
     master_ += clamp(target-master_, -masterStep, masterStep);
@@ -496,12 +496,17 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
     }
     for (unsigned lr = 0; lr < 2; ++lr) {
       float x = semantic[active_.highRight ? 1-lr : lr]*envelope_;
+      const float magnitude = x < 0 ? -x : x;
+      if (magnitude > blockPeak) blockPeak = magnitude;
       if (x > 32767.0f/32768 || x < -1) ++clips;
       x = clamp(x, -1, 32767.0f/32768);
       output[i*2+lr] = int16_t(x*32768);
     }
   }
   if (clips) clips_.fetch_add(clips, std::memory_order_relaxed);
+  float peak = outputPeak_.load(std::memory_order_relaxed);
+  while (blockPeak > peak &&
+         !outputPeak_.compare_exchange_weak(peak, blockPeak, std::memory_order_relaxed)) {}
   float previous = limiterMin_.load(std::memory_order_relaxed);
   while (limitMin < previous &&
          !limiterMin_.compare_exchange_weak(previous, limitMin, std::memory_order_relaxed)) {}

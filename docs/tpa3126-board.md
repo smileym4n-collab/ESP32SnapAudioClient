@@ -104,7 +104,7 @@ Do these with **no speakers connected** (or dummy loads) first.
 4. `dsp dac` should show power state 5 (run) and the analogue-mute monitor
    released once XSMT is high.
 5. Pot: read `[dsp-pot]` raw values at both end stops and set `VOLUME_ADC_MIN` /
-   `VOLUME_ADC_MAX` in `board_config.h` (provisional 80 / 2700). Unplug the wiper:
+   `VOLUME_ADC_MAX` in `board_config.h` (80 / 2680; measured 2026-11-28: ~0 at the bottom stop, 2680-2690 at the top). Unplug the wiper:
    output must go to mute.
 6. LEDs: confirm the Wi-Fi LED blinks while connecting. If it is inverted, set
    `WIFI_STATUS_LED_ACTIVE_HIGH` / `BT_STATUS_LED_ACTIVE_HIGH` to `false`.
@@ -138,7 +138,7 @@ Do these with **no speakers connected** (or dummy loads) first.
 ## Open items
 
 - LED polarity depends on the front-panel harness (assumed active-high).
-- Volume ADC endpoints need bench calibration.
+- Level: the R12/R13 pad (1.2k/1.5k, 0.556 into the TPA3126's 60 kOhm input at 20 dB gain; GAIN/SLV 5.6 kOhm to GND, master) gives ~11.7 Vrms at digital full scale, past the ~9 Vrms bridge clip point at 14.4 V PVDD. Full pot reaches 0 dBFS (see `dsp load` output peak), so more loudness needs a higher PVDD, and then more amplifier gain or less pad.
 - I2S stays at 16-bit frames with 32fs BCK (the configuration verified on the
   earlier bench board). The schematic note suggests 64fs / 32-bit slots; that
   would need new PCM5122 PLL dividers and is not done here.

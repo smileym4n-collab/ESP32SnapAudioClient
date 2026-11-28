@@ -1,12 +1,37 @@
 # Snapserver Notes For ESP32 Audio Client
 
-This branch's **Snapclient mode** expects an **Opus** Snapserver stream on an **ESP32-WROVER-IE-N16R8** target.
+This branch's **Snapclient mode** plays a **FLAC** or **Opus** Snapserver stream on an **ESP32-WROVER-IE-N16R8** target. The decoder is chosen per stream from the codec header Snapserver sends, so switching the server needs no reflash. The serial log shows which one is in use:
+
+```text
+[snapclient] codec=flac decoder=FLACDecoderFoxen
+```
+
+## FLAC or Opus?
+
+| | FLAC | Opus |
+| --- | --- | --- |
+| Quality | Lossless (no second lossy stage after Spotify) | Lossy re-encode |
+| Wi-Fi bandwidth | ~0.7-1 Mbit/s | ~0.2 Mbit/s |
+| ESP32 core-1 load (2026-11-28, TPA3126 board) | 58 % busy, 42 % idle | 86 % busy, 14 % idle |
+| Device sample rate | 44.1 kHz (as the source) | 48 kHz (Opus has no 44.1 kHz) |
+
+FLAC is the default recommendation when the speaker has a decent Wi-Fi signal.
+Opus is the fallback for weak links. PCM (`codec=pcm`, ~1.4 Mbit/s) needs a very
+strong signal and is not recommended.
+
+FLAC example:
+
+```ini
+[stream]
+buffer = 2000
+source = pipe:///tmp/snapfifo_spotify?name=Spotify&sampleformat=44100:16:2&codec=flac&chunk_ms=20
+```
 
 ## Recommended stream profile
 
 Use these settings for the stream this client connects to:
 
-- codec: `opus`
+- codec: `flac` (or `opus` for weak Wi-Fi)
 - sample format: `44100:16:2`
 
 That means the source FIFO is:
@@ -15,9 +40,9 @@ That means the source FIFO is:
 - 16-bit samples
 - 2 channels
 
-Snapserver will encode that source to Opus for transport, and the ESP32 decodes Opus to 48 kHz PCM for I2S output.
+With FLAC the ESP32 plays 44.1 kHz end to end. With Opus, Snapserver resamples to 48 kHz and the ESP32 decodes Opus to 48 kHz PCM for I2S output (next section).
 
-## Sample rates: why 44.1 kHz in but 48 kHz out
+## Opus sample rate: why 44.1 kHz in but 48 kHz out
 
 Opus only supports 48/24/16/12/8 kHz - it has no 44.1 kHz mode. So the `44100` in
 the profile above is just the **source FIFO** rate (what librespot/Spotify feeds
@@ -51,7 +76,7 @@ Note: earlier PCM-transport builds ran the client at 44.1 kHz end to end. Moving
 Opus changed the on-device rate to 48 kHz - the 44.1 kHz now lives only on the
 server's input side.
 
-## Example `snapserver.conf` source line
+## Example Opus `snapserver.conf` source line
 
 ```ini
 [stream]
@@ -68,7 +93,7 @@ any client-side tuning. `2000` ms is a good starting point for music over Wi-Fi;
 raise it if you still see dropouts at weaker signal, lower it only if you need
 tighter sync. It does not affect Bluetooth mode.
 
-## Why this branch uses Opus
+## Why Opus was used first
 
 - the shared ESP32 I2S/DAC path has already been validated through Bluetooth mode
 - PCM transport is too bandwidth-heavy for anything but a very strong ESP32 Wi-Fi signal
@@ -87,9 +112,10 @@ sudo systemctl restart snapserver
 
 ## What to watch for
 
-- Opus adds CPU decode work on the ESP32
-- Wi-Fi quality still matters, but transport bandwidth is much lower than PCM
-- this build expects `codec=opus` with a `44100:16:2` FIFO input profile
+- Opus decode is the heaviest job on the ESP32 (about two thirds of core 1); FLAC is much lighter
+- Wi-Fi quality matters more with FLAC; switch back to Opus if you hear dropouts at weak signal
+- both codecs expect a `44100:16:2` FIFO input profile
+- the ESP32's compressed queue is 512 KB in PSRAM, several seconds of FLAC
 
 ## Bring-up recommendations
 

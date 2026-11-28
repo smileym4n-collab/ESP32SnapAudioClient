@@ -1,5 +1,7 @@
 #pragma once
 
+#include "loop_watch.h"
+#include <atomic>
 #include <vector>
 
 #include <Arduino.h>
@@ -65,6 +67,16 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
   void end() override {
     if (instance() == this) {
       instance() = nullptr;
+      // The library's end() suspends the output task wherever it is. Mid-chunk
+      // it can hold the I2S driver lock (it waits inside i2s_write whenever the
+      // DMA buffers are full), and the restart mute's own I2S write then blocks
+      // forever: OTA uploads hung after "snap loop task stopped". Let the task
+      // finish its current chunk and park first.
+      const uint32_t startMs = millis();
+      while (stepping().load(std::memory_order_acquire) &&
+             millis() - startMs < 1000) {
+        delay(1);
+      }
     }
     snap_arduino::SnapProcessorRTOS::end();
   }
@@ -218,9 +230,25 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
   uint8_t rebufferResumePercent_ = 75;
 
   static void taskCopy() {
-    while (instance() != nullptr) {
-      instance()->copyTaskStep();
+    ProjectSnapProcessorRTOS *self = instance();
+    if (self == nullptr) {
+      // Stopped: park instead of returning straight to the Task wrapper, which
+      // would call us again in a tight loop at priority 4.
+      delay(1);
+      return;
     }
+    stepping().store(true, std::memory_order_release);
+    if (instance() != nullptr) {
+      self->copyTaskStep();
+    }
+    stepping().store(false, std::memory_order_release);
+  }
+
+  // True while the output task is inside copyTaskStep (possibly holding the
+  // I2S or buffer locks); end() waits for it to clear before suspending.
+  static std::atomic<bool> &stepping() {
+    static std::atomic<bool> value{false};
+    return value;
   }
 
   static ProjectSnapProcessorRTOS *&instance() {
@@ -283,10 +311,12 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
 
       const size_t bytesToWrite =
           bytesRead > 0 ? static_cast<size_t>(bytesRead) : 0;
+      const uint32_t writeStartUs = micros();
       const size_t bytesWritten =
           bytesToWrite > 0
               ? p_snap_output->audioWrite(chunkBuffer_.data(), bytesToWrite)
               : 0;
+      loop_watch::addTime(loop_watch::kAudioWrite, micros() - writeStartUs);
       if (bytesWritten != bytesToWrite) {
         ++outputShortWriteCount_;
         Serial.printf(
@@ -309,6 +339,12 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
     }
 
     if (!copiedChunk) {
+      delay(1);
+    } else if (loop_watch::stalledMs() > 20) {
+      // This task (priority 4) shares core 1 with the main loop (priority 1)
+      // and only sleeps when I2S is full. If decode + DSP cannot keep up it
+      // never sleeps, which freezes the pot, amplifier sequencing, serial and
+      // the HTTP/OTA API. Give the loop a tick whenever it has been starved.
       delay(1);
     }
   }

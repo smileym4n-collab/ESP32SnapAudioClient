@@ -60,8 +60,12 @@ static constexpr int VOLUME_ADC_PIN = 34;
 // Provisional raw 12-bit endpoints at 11 dB attenuation. Calibrate on the bench
 // from the [dsp-pot] serial log with the pot at each end stop.
 static constexpr int VOLUME_ADC_MIN = 80;
-static constexpr int VOLUME_ADC_MAX = 2700;
-static constexpr float VOLUME_MIN_DB = -60.0f;
+// Measured 2026-11-28: ~0 at the bottom stop, 2680-2690 at the top stop.
+static constexpr int VOLUME_ADC_MAX = 2680;
+// Pot travel maps linearly in dB from this level (just above the 2% mute zone)
+// to 0 dB. -60 dB left the bottom third nearly inaudible; -45 dB spreads the
+// useful range over more of the travel.
+static constexpr float VOLUME_MIN_DB = -45.0f;
 
 // ---------- Mode button (J2 pin 2 -> GND) ----------
 // GPIO22 with external 10k pull-up R35. Cold boot always starts in Snapclient

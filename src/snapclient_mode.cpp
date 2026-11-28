@@ -4,6 +4,8 @@
 #include <esp_ota_ops.h>
 #include <esp_heap_caps.h>
 
+#include "loop_watch.h"
+
 #include "bluetooth_name_store.h"
 #include "board_config.h"
 #include "channel_mode_store.h"
@@ -202,7 +204,7 @@ bool SnapclientMode::startSnapclientServices() {
       app_config::AUDIO_BITS_PER_SAMPLE,
       app_config::AUDIO_CHANNELS);
   Serial.println(
-      "[audio] path=Snapserver Opus -> OpusAudioDecoder -> shared I2S DAC");
+      "[audio] path=Snapserver Opus or FLAC (auto) -> decoder -> shared I2S DAC");
   Serial.printf("[i2s] initial format=%lu Hz, %u-bit, %u ch\n",
                 static_cast<unsigned long>(app_config::AUDIO_SAMPLE_RATE),
                 app_config::AUDIO_BITS_PER_SAMPLE,
@@ -219,7 +221,7 @@ bool SnapclientMode::startSnapclientServices() {
                 RTOS_MAX_QUEUE_ENTRY_COUNT);
   Serial.printf("[snapclient] output task priority=%d\n",
                 RTOS_TASK_PRIORITY);
-  Serial.println("[snapclient] decoder=OpusAudioDecoder");
+  Serial.println("[snapclient] decoder=Opus or FLAC, chosen from the Snapserver codec header");
   Serial.printf("[snapclient] output gain=%.2f\n",
                 app_config::SNAPCLIENT_OUTPUT_GAIN);
   Serial.printf("[snapclient] final pcm gain=%.2f\n",
@@ -265,8 +267,11 @@ void SnapclientMode::loop() {
   if (powerSource_ == app_config::PowerSource::Battery) {
     batteryMonitor_.update();
   }
+  loop_watch::stage("snap:http-api");
   handleControlApi();
+  loop_watch::stage("snap:saves");
   flushPendingControlSaves(false);
+  loop_watch::stage("snap:ota/wifi");
 
   if (otaRebootPending_ &&
       static_cast<int32_t>(millis() - otaRestartAtMs_) >= 0) {
@@ -304,9 +309,12 @@ void SnapclientMode::loop() {
     }
   }
 
+  loop_watch::stage("snap:stall-check");
   recoverFromOutputStall();
+  loop_watch::stage("snap:runtime-log");
   snapProcessor_->logRuntime();
 
+  loop_watch::stage("snap:delay");
   delay(app_config::MAIN_LOOP_DELAY_MS);
 }
 
@@ -494,10 +502,22 @@ bool SnapclientMode::connectWifiWithTimeout() {
   uint32_t lastLedToggleMs = startMs;
   bool wifiLedOn = false;
   writeWifiStatusLed(wifiLedOn);
+  uint32_t lastBeginMs = startMs;
   while (WiFi.status() != WL_CONNECTED &&
          (millis() - startMs) < app_config::SNAP_WIFI_CONNECT_TIMEOUT_MS) {
     delay(app_config::SNAP_WIFI_RETRY_DELAY_MS);
     const uint32_t nowMs = millis();
+    // A refused attempt (often the router still holding the association from
+    // before a power cut) does not retry by itself; start a fresh one instead
+    // of waiting out the whole timeout.
+    if (WiFi.status() == WL_CONNECT_FAILED &&
+        nowMs - lastBeginMs >= app_config::SNAP_WIFI_REBEGIN_MIN_MS) {
+      Serial.print("[wifi] attempt refused, retrying");
+      WiFi.disconnect();
+      delay(100);
+      WiFi.begin(app_config::SNAP_WIFI_SSID, app_config::SNAP_WIFI_PASSWORD);
+      lastBeginMs = millis();
+    }
     if (nowMs - lastLedToggleMs >= app_config::MODE_LED_WIFI_BLINK_INTERVAL_MS) {
       lastLedToggleMs = nowMs;
       wifiLedOn = !wifiLedOn;

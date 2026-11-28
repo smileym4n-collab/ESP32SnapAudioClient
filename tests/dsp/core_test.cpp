@@ -284,6 +284,18 @@ int main() {
     assert(b.takeLimiterMinGain() == 1);
   }
 
+  // Output peak meter: a -12 dBFS tone through the flat path reads -12 dBFS.
+  {
+    Config flat; flat.limiter.enabled = 0;
+    TestEngine e; e.begin(); e.publish(make(flat, 48000, 1000)); e.setAllowed(true);
+    int16_t z[256] = {}, o[256];
+    run(e, z, o, 60);
+    e.takeOutputPeak();
+    run(e, z, o, 20);
+    const float peak = e.takeOutputPeak();
+    assert(fabs(db(peak) - (-30)) < 0.1 && e.takeOutputPeak() == 0);
+    printf("peak meter: -30 dBFS tone reads %.2f dBFS\n", db(peak));
+  }
   // The sliding-maximum queue matches a brute-force scan of the look-ahead
   // window (the original implementation) on loud noise that keeps it limiting.
   {

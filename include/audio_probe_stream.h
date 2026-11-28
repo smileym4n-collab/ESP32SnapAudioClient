@@ -7,6 +7,7 @@
 #include "AudioTools.h"
 #include "audio_output_controller.h"
 #include "channel_mode.h"
+#include "loop_watch.h"
 
 class AudioProbeStream : public audio_tools::AudioStream {
  public:
@@ -92,6 +93,13 @@ class AudioProbeStream : public audio_tools::AudioStream {
   }
 
   size_t write(const uint8_t *data, size_t len) override {
+    const uint32_t startUs = micros();
+    const size_t written = writeTimed(data, len);
+    loop_watch::addTime(loop_watch::kOutputWrite, micros() - startUs);
+    return written;
+  }
+
+  size_t writeTimed(const uint8_t *data, size_t len) {
     if (target_ == nullptr) {
       return 0;
     }

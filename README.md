@@ -8,7 +8,7 @@
 Firmware that turns an **ESP32-WROVER** + external I2S DAC into a dual-mode audio
 receiver:
 
-- a **synchronized Snapcast speaker** (multi-room audio over Wi-Fi, Opus transport), or
+- a **synchronized Snapcast speaker** (multi-room audio over Wi-Fi, FLAC or Opus transport), or
 - a **standalone Bluetooth speaker** (A2DP sink).
 
 It boots into Snapcast mode and you flip to Bluetooth (and back) with a single
@@ -19,8 +19,9 @@ Version: **2.4.0**
 ## Features
 
 - **Two modes, one device** — Snapcast client over Wi-Fi, or Bluetooth A2DP sink.
-- **Opus Snapcast transport** — compressed audio keeps playback stable on weaker
-  ESP32 Wi-Fi, decoded to 48 kHz PCM on-device.
+- **FLAC or Opus Snapcast transport** — chosen automatically from the stream's
+  codec. FLAC is lossless and lighter to decode; Opus uses about a sixth of the
+  bandwidth for weaker Wi-Fi.
 - **Channel routing** — play `stereo`, or fold `left`/`right` to both DAC channels
   (great for using one board as a mono left or right speaker in a stereo pair).
 - **Companion-app HTTP API** — a small local API on port `8080` for controls
@@ -88,8 +89,8 @@ If the front-panel LEDs are common-anode, set the `*_ACTIVE_HIGH` flags in
    ```
 
 3. Point the device at your Snapserver by editing `snapServerIp()` in
-   [snapclient_config.h](include/snapclient_config.h), and set up an Opus stream
-   on the server — see [docs/snapserver.md](docs/snapserver.md).
+   [snapclient_config.h](include/snapclient_config.h), and set up a FLAC or Opus
+   stream on the server — see [docs/snapserver.md](docs/snapserver.md).
 
 The build uses PlatformIO's `default_16MB.csv` partition table, which provides
 two OTA app slots.
@@ -99,11 +100,11 @@ two OTA app slots.
 ### Snapclient mode (default)
 
 Cold boot always starts here. The device joins Wi-Fi as a station, connects to
-Snapserver, decodes the Opus stream to 48 kHz PCM, and plays it through the I2S
-DAC. A deep compressed buffer absorbs Wi-Fi jitter, and the local control API
+Snapserver, decodes the FLAC (44.1 kHz) or Opus (48 kHz) stream to PCM, and
+plays it through the I2S DAC. A deep compressed buffer absorbs Wi-Fi jitter, and the local control API
 comes up on port `8080`.
 
-Expected Snapserver stream: `codec=opus`, `sampleformat=44100:16:2`. See
+Expected Snapserver stream: `codec=flac` (or `opus`), `sampleformat=44100:16:2`. See
 [docs/snapserver.md](docs/snapserver.md) for a worked example and the recommended
 `buffer` setting.
 

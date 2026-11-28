@@ -6,6 +6,7 @@
 #include "amp_control.h"
 #include "board_config.h"
 #include "dsp_control.h"
+#include "loop_watch.h"
 #include "snapclient_config.h"
 
 using namespace audio_tools;
@@ -165,10 +166,12 @@ size_t AudioOutputController::writeRaw(const uint8_t *data, size_t length) {
   static uint16_t windowPeak = 0;
 
   const uint16_t gainQ15 = currentGainQ15();
+  const uint32_t i2sStartUs = micros();
   const size_t written =
       (config_.bits_per_sample == 16 && gainQ15 < kFullScaleGainQ15)
           ? writeGainAdjusted(data, length, gainQ15)
           : i2sOut_.write(data, length);
+  loop_watch::addTime(loop_watch::kI2sWrite, micros() - i2sStartUs);
 
   if (app_config::AUDIO_DEBUG_STATS_ENABLED) {
     windowBytes += static_cast<uint32_t>(written);
