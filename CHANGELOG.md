@@ -4,6 +4,8 @@
 
 - `tpa3126` branch: added switchable, tuneable enhancement stages to each preset (shared engine with ESP32BTAudioClient): loudness compensation that follows the master/pot level (`dsp loud`), psychoacoustic virtual bass using 2nd/3rd harmonic synthesis (`dsp vbass`), and a 32-sample look-ahead limiter on both outputs with shared gain (`dsp limit`, on at 0 dBFS by default). Loudness and virtual bass default to off.
 - Added `dsp load` and average DSP load reporting in `dsp status`; the limiter's largest gain reduction is also shown.
+- Fixed a task-watchdog reboot about 5 s after Bluetooth playback started. The limiter scanned its 32-sample look-ahead window with `fmaxf` (a library call on the ESP32) for every sample, which starved the core 0 idle task, as the DSP runs inside the A2DP callback there. It now uses a sliding-maximum queue with plain comparisons, and the biquad step is inlined. Output matches the previous limiter within 1 LSB. Measured with the `rew` preset at 48 kHz: 16.7 % of one core with the limiter, 25.2 % with every stage on.
+- Added `dsp bench`: offline cost of the active preset and of each enhancement stage, without audio playing.
 - DSP settings are now schema 3 (724 bytes). Schema-2 saves keep their tuning and get enhancement defaults; schema-1 migration is unchanged. Migration moved into the shared engine (`audio_dsp::loadStore`).
 
 - `tpa3126` branch: ported the DSP engine from ESP32BTAudioClient. The default is now the `rew` preset: 3500 Hz LR4 crossover, 75 Hz BW4 woofer subsonic high-pass and a 0.04167 ms (2-sample) tweeter delay. The earlier 2400 Hz LR4 tuning is kept as the `original` preset; `dsp preset rew|original` switches between them with a fade.

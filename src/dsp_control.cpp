@@ -270,6 +270,69 @@ void loadReport() {
       100*us/realUs, us*128.0f/frames, 128e6f/rate, realUs/1e6f);
 }
 
+#ifdef ESP32
+// Offline cost of the active preset and of each enhancement stage, measured on
+// a temporary engine with noise input, so no audio has to be playing. Runs in
+// the caller's task (the main loop), on whichever core that is pinned to.
+float benchConfig(Engine &e, const Config &c, unsigned rate, const int16_t *input, int16_t *output) {
+  Prepared p;
+  const char *error = nullptr;
+  if (!prepare(c, rate, 0, -30, p, error)) return -1;
+  e.setAllowed(false);
+  e.process(input, output, 128, rate);  // fade to zero so the next bank is taken
+  if (!e.publish(p)) return -1;
+  e.process(input, output, 128, rate);
+  e.setMaster(dbGain(-6));
+  e.setAllowed(true);
+  for (unsigned i = 0; i < 16; ++i) e.process(input, output, 128, rate);
+  constexpr unsigned kBlocks = 100;
+  const uint32_t start = micros();
+  for (unsigned i = 0; i < kBlocks; ++i) e.process(input, output, 128, rate);
+  return float(micros() - start)/(kBlocks*128);
+}
+void bench() {
+  const unsigned rate = engine.appliedRate() ? engine.appliedRate() : requestedRate.load();
+  void *engineMemory = heap_caps_malloc(sizeof(Engine), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  void *workspaceMemory = heap_caps_malloc(sizeof(Workspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!workspaceMemory) workspaceMemory = heap_caps_malloc(sizeof(Workspace), MALLOC_CAP_8BIT);
+  int16_t input[256], output[256];  // 1 KB on the caller's stack
+  if (!engineMemory || !workspaceMemory || !rate) {
+    Serial.printf("[dsp-bench] cannot allocate a temporary engine: engine(%u B)=%s workspace(%u B)=%s rate=%u; "
+        "internal free=%u largest=%u\n", unsigned(sizeof(Engine)), engineMemory ? "ok" : "FAILED",
+        unsigned(sizeof(Workspace)), workspaceMemory ? "ok" : "FAILED", rate,
+        unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+  } else {
+    Engine *e = new (engineMemory) Engine;
+    Workspace *w = new (workspaceMemory) Workspace{};
+    e->begin(w);
+    uint32_t seed = 1;
+    for (unsigned i = 0; i < 256; ++i) { seed = seed*1664525u + 1013904223u; input[i] = int16_t(seed >> 17) - 16384; }
+    Config base = config();
+    base.loudness.enabled = base.bass.enabled = base.limiter.enabled = 0;
+    Config limit = base, loud = base, vbass = base, all = base;
+    limit.limiter.enabled = 1; loud.loudness.enabled = 1; vbass.bass.enabled = 1;
+    all.limiter.enabled = all.loudness.enabled = all.bass.enabled = 1;
+    const struct { const char *name; const Config *config; } runs[] = {
+        {"filters only", &base}, {"+ limiter", &limit}, {"+ loudness", &loud},
+        {"+ vbass", &vbass}, {"all stages", &all}, {"active preset", &config()}};
+    const float budget = 1e6f/rate;
+    Serial.printf("[dsp-bench] Fs=%u Hz, %.2f us per frame is 100%% of one core\n", rate, budget);
+    for (const auto &run : runs) {
+      const float us = benchConfig(*e, *run.config, rate, input, output);
+      if (us < 0) Serial.printf("[dsp-bench] %-13s invalid at this rate\n", run.name);
+      else Serial.printf("[dsp-bench] %-13s %.2f us/frame = %.1f%% of one core\n", run.name, us, 100*us/budget);
+      delay(1);
+    }
+    e->~Engine();
+  }
+  heap_caps_free(workspaceMemory);
+  heap_caps_free(engineMemory);
+}
+#else
+void bench() { Serial.println("[dsp-bench] ESP32 only"); }
+#endif
+
 void enhancementStatus(const Config &c) {
   const Loudness &l = c.loudness;
   const VirtualBass &b = c.bass;
@@ -421,7 +484,7 @@ void help() {
   Serial.println("dsp high|low peq <1..8> peak|lowshelf|highshelf <Hz> <Q> <dB>");
   Serial.println("dsp high|low peq <1..8> notch <Hz> <Q>");
   Serial.println("dsp high|low peq <1..8> on|off|clear | peq clear");
-  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | load");
+  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | load | bench");
   Serial.println("dsp loud on|off | ref <-60..0 dB> | slope <0..1> | bass <0..12 dB> [Hz] | treble <0..12 dB> [Hz]");
   Serial.println("dsp vbass on|off | freq <40..250 Hz> | level <-30..6 dB> | blend <0..1>");
   Serial.println("dsp limit on|off | threshold <-24..0 dBFS> | release <10..2000 ms>");
@@ -574,6 +637,7 @@ void command(char *line) {
   if (n == 1 || (n == 2 && eq(1, "help"))) { help(); return; }
   if (n == 2 && eq(1, "status")) { status(); return; }
   if (n == 2 && eq(1, "load")) { loadReport(); return; }
+  if (n == 2 && eq(1, "bench")) { bench(); return; }
   if (n == 2 && eq(1, "dac")) { dacStatus(); return; }
   if (n == 2 && eq(1, "scan")) { i2cScan(); return; }
   if (n == 4 && eq(1, "pot") && eq(2, "log") && (eq(3, "on") || eq(3, "off"))) {

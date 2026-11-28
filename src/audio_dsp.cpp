@@ -124,6 +124,8 @@ struct LegacyStoreV2 {
   LegacyConfigV2 presets[kPresets];
 };
 static_assert(sizeof(LegacyStoreV2) == 612, "schema 2 blob layout");
+static_assert(kLimiterLookahead + 1 < 64 && kLimiterLookahead < 255,
+              "limiter queue capacity and 8-bit sample times");
 }  // namespace
 
 float dbGain(float db) { return powf(10, db/20); }
@@ -351,18 +353,15 @@ bool Engine::publish(const Prepared &p) {
   pending_.store(true, std::memory_order_release);
   return true;
 }
-float Engine::filter(float x, const Biquad &c, State &s) {
-  const float y = c.b0*x + s.z1;
-  s.z1 = c.b1*x - c.a1*y + s.z2;
-  s.z2 = c.b2*x - c.a2*y;
-  return y;
-}
 void Engine::reset() {
   for (auto &channel : state_) for (auto &s : channel) s = {};
   for (auto &s : bassState_) s = {};
   memset(workspace_->delay, 0, sizeof(workspace_->delay));
   memset(limitDelay_, 0, sizeof(limitDelay_));
-  memset(limitPeak_, 0, sizeof(limitPeak_));
+  limitHead_ = limitTail_ = 0;
+  limitClock_ = 0;
+  limitHeldPeak_ = -1;
+  limitRequired_ = 1;
   position_ = limitPosition_ = 0;
   phase_ = 0;
   loudLow_ = loudHigh_ = loudBassK_ = loudTrebleK_ = 0;
@@ -467,20 +466,33 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
     }
     if (++position_ == kDelaySamples) position_ = 0;
     if (active_.limiter) {
-      // Required gain over the look-ahead window (including the outgoing
-      // sample), approached with a fast attack and the configured release.
-      float peak = fmaxf(fabsf(semantic[0]), fabsf(semantic[1]));
-      for (unsigned k = 0; k < kLimiterLookahead; ++k) peak = fmaxf(peak, limitPeak_[k]);
-      const float required = peak > active_.limitThreshold ? active_.limitThreshold/peak : 1;
+      // Required gain over the look-ahead window (the incoming sample and the
+      // previous kLimiterLookahead, including the outgoing one), approached with
+      // a fast attack and the configured release. Plain comparisons only: libm
+      // fmaxf/fminf and a per-sample division are function calls on the ESP32.
+      const float a = fabsf(semantic[0]), b = fabsf(semantic[1]);
+      const float incoming = a > b ? a : b;
+      constexpr unsigned mask = kLimitQueue - 1;
+      while (limitTail_ != limitHead_ && limitQueuePeak_[(limitTail_-1) & mask] <= incoming) --limitTail_;
+      limitQueuePeak_[limitTail_ & mask] = incoming;
+      limitQueueTime_[limitTail_ & mask] = limitClock_;
+      ++limitTail_;
+      while (uint8_t(limitClock_ - limitQueueTime_[limitHead_ & mask]) > kLimiterLookahead) ++limitHead_;
+      ++limitClock_;
+      const float peak = limitQueuePeak_[limitHead_ & mask];
+      if (peak != limitHeldPeak_) {
+        limitHeldPeak_ = peak;
+        limitRequired_ = peak > active_.limitThreshold ? active_.limitThreshold/peak : 1;
+      }
+      const float required = limitRequired_;
       limitGain_ += (required - limitGain_)*(required < limitGain_ ? active_.limitAttack : active_.limitRelease);
-      limitPeak_[limitPosition_] = fmaxf(fabsf(semantic[0]), fabsf(semantic[1]));
       for (unsigned ch = 0; ch < 2; ++ch) {
         const float delayed = limitDelay_[ch][limitPosition_];
         limitDelay_[ch][limitPosition_] = semantic[ch];
         semantic[ch] = delayed*limitGain_;
       }
       if (++limitPosition_ == kLimiterLookahead) limitPosition_ = 0;
-      limitMin = fminf(limitMin, limitGain_);
+      if (limitGain_ < limitMin) limitMin = limitGain_;
     }
     for (unsigned lr = 0; lr < 2; ++lr) {
       float x = semantic[active_.highRight ? 1-lr : lr]*envelope_;

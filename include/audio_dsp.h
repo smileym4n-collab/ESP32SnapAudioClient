@@ -4,6 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__)
+#define DSP_INLINE inline __attribute__((always_inline))
+#else
+#define DSP_INLINE inline
+#endif
+
 // Shared speaker DSP engine. This file and src/audio_dsp.cpp are kept identical
 // in ESP32BTAudioClient and ESP32SnapAudioClient.
 namespace audio_dsp {
@@ -169,11 +175,25 @@ class Engine {
   bool loudSettle_ = true;
   float bassPower_ = 0;
   float limitDelay_[2][kLimiterLookahead] = {};
-  float limitPeak_[kLimiterLookahead] = {};
+  // Sliding maximum of the per-sample peaks over the look-ahead window, kept
+  // as a monotonic queue (about two comparisons per sample instead of a scan).
+  // Times are 8-bit sample counts; entries expire after kLimiterLookahead.
+  static constexpr unsigned kLimitQueue = 64;  // power of two > window
+  float limitQueuePeak_[kLimitQueue] = {};
+  uint8_t limitQueueTime_[kLimitQueue] = {};
+  unsigned limitHead_ = 0, limitTail_ = 0;
+  uint8_t limitClock_ = 0;
   unsigned limitPosition_ = 0;
-  float limitGain_ = 1;
+  float limitGain_ = 1, limitHeldPeak_ = -1, limitRequired_ = 1;
   void reset();
-  float filter(float value, const Biquad &c, State &s);
+  // Defined here and forced inline: an out-of-line call per biquad per sample
+  // is a measurable share of the ESP32 audio budget.
+  DSP_INLINE float filter(float x, const Biquad &c, State &s) {
+    const float y = c.b0*x + s.z1;
+    s.z1 = c.b1*x - c.a1*y + s.z2;
+    s.z2 = c.b2*x - c.a2*y;
+    return y;
+  }
   float virtualBass(float x);
 };
 }  // namespace audio_dsp

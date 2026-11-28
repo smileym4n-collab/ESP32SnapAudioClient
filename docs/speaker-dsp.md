@@ -231,6 +231,28 @@ report as a share of real time on one core, plus the per-128-frame time and
 budget. `max128FrameBlock` is the worst case including pre-emption by the radio
 stack, so it overstates the DSP's own cost.
 
+`dsp bench` needs no audio. It runs a temporary engine on noise and reports the
+cost of the active preset with each stage on its own and all together. It needs
+about 2.3 KB of free internal RAM for that engine. Measured on the TPA3126
+WROVER board at 48 kHz with the `rew` preset (2026-11-28):
+
+| Configuration | µs per frame | Share of one core |
+| --- | --- | --- |
+| Filters only | 2.79 | 13.4 % |
+| + limiter | 3.49 | 16.7 % |
+| + loudness | 3.00 | 14.4 % |
+| + virtual bass | 4.36 | 20.9 % |
+| All stages | 5.26 | 25.2 % |
+
+The Bluetooth source runs the DSP inside the A2DP data callback on core 0,
+alongside the SBC decoder and the Bluetooth stack, so keep the per-sample loop
+free of library calls. The first version of the limiter scanned all 32
+look-ahead peaks with `fmaxf` for every sample. On the ESP32 that is a libm call
+(with two `__fpclassifyf` calls), and with A2DP playing it starved the core 0
+idle task until the task watchdog rebooted the board. The limiter now keeps a
+monotonic sliding-maximum queue (about two comparisons per sample) and divides
+only when the window peak changes. The biquad step is forced inline.
+
 ## Complete serial command reference
 
 Use the existing 115200-baud serial connection. Project monitor settings enable
@@ -269,6 +291,7 @@ outside DSP lines. Maximum DSP line length is 191 characters; overflow is discar
 | `dsp tone off` | Fade back to normal programme input |
 | `dsp loud …` / `dsp vbass …` / `dsp limit …` | Enhancement stages; see above |
 | `dsp load` | Average DSP load since the last report |
+| `dsp bench` | Offline DSP cost per stage, no audio needed |
 | `dsp defaults` | Reset the active preset to its defaults in RAM and turn tone off |
 | `dsp defaults all` | Reset both presets and select `rew` |
 | `dsp save` | Save both presets and the active preset, excluding tone |

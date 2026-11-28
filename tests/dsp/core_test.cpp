@@ -284,6 +284,48 @@ int main() {
     assert(b.takeLimiterMinGain() == 1);
   }
 
+  // The sliding-maximum queue matches a brute-force scan of the look-ahead
+  // window (the original implementation) on loud noise that keeps it limiting.
+  {
+    Config flat;  // no filters, no delay: both outputs are the mono signal
+    flat.limiter.thresholdDb = -6; flat.limiter.releaseMs = 50;
+    Config open = flat; open.limiter.enabled = 0;
+    const Prepared lp = make(flat);
+    TestEngine a, b; a.begin(); b.begin();
+    a.publish(make(open)); b.publish(lp); a.setAllowed(true); b.setAllowed(true);
+    float peaks[kLimiterLookahead] = {}, delayed[kLimiterLookahead] = {}, gain = 1;
+    unsigned position = 0, seed = 12345, compared = 0;
+    int worst = 0;
+    for (unsigned block = 0; block < 200; ++block) {
+      int16_t in[256], x[256], y[256];
+      for (unsigned k = 0; k < 128; ++k) {
+        seed = seed*1664525u + 1013904223u;
+        // Bursts and decays so both attack and release paths are exercised.
+        const float level = (block/8)%2 ? 0.9f : 0.2f;
+        in[2*k] = in[2*k+1] = int16_t((int(seed>>16) - 32768)*level);
+      }
+      a.process(in,x,128,48000); b.process(in,y,128,48000);
+      for (unsigned k = 0; k < 128; ++k) {
+        const float s = x[2*k]/32768.0f;
+        float peak = fabsf(s);
+        for (float p : peaks) peak = std::max(peak, p);
+        const float required = peak > lp.limitThreshold ? lp.limitThreshold/peak : 1;
+        gain += (required - gain)*(required < gain ? lp.limitAttack : lp.limitRelease);
+        peaks[position] = fabsf(s);
+        const float reference = delayed[position]*gain;
+        delayed[position] = s;
+        position = (position+1)%kLimiterLookahead;
+        if (block >= 120) {
+          worst = std::max(worst, abs(int(lrintf(reference*32768)) - y[2*k]));
+          assert(y[2*k] == y[2*k+1]);
+          ++compared;
+        }
+      }
+    }
+    assert(worst <= 2 && compared == 80*128 && b.takeLimiterMinGain() < 0.6f);
+    printf("limiter queue vs brute-force scan: max difference %d LSB over %u samples\n", worst, compared);
+  }
+
   // Loudness: boost follows the master level below the reference.
   {
     Config loud = presetDefaults(1);
