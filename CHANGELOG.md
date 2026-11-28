@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- `tpa3126` branch: added switchable, tuneable enhancement stages to each preset (shared engine with ESP32BTAudioClient): loudness compensation that follows the master/pot level (`dsp loud`), psychoacoustic virtual bass using 2nd/3rd harmonic synthesis (`dsp vbass`), and a 32-sample look-ahead limiter on both outputs with shared gain (`dsp limit`, on at 0 dBFS by default). Loudness and virtual bass default to off.
+- Added `dsp load` and average DSP load reporting in `dsp status`; the limiter's largest gain reduction is also shown.
+- DSP settings are now schema 3 (724 bytes). Schema-2 saves keep their tuning and get enhancement defaults; schema-1 migration is unchanged. Migration moved into the shared engine (`audio_dsp::loadStore`).
+
 - `tpa3126` branch: ported the DSP engine from ESP32BTAudioClient. The default is now the `rew` preset: 3500 Hz LR4 crossover, 75 Hz BW4 woofer subsonic high-pass and a 0.04167 ms (2-sample) tweeter delay. The earlier 2400 Hz LR4 tuning is kept as the `original` preset; `dsp preset rew|original` switches between them with a fade.
 - Added independent per-branch high-pass and low-pass filters (`dsp high|low hpf|lpf <Hz> [lr2|bw2|lr4|bw4]`, `off`), `dsp <output> delayus <µs>`, `dsp defaults all` and eight PEQ slots per branch (was six).
 - Added automatic headroom: a common input attenuation equal to the largest steady-state boost of either branch.

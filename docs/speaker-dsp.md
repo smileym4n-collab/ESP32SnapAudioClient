@@ -132,14 +132,104 @@ Automatic headroom: after every change the firmware computes each branch's peak
 steady-state gain (filters, PEQ and trim) over 10 Hz–0.49 × Fs and at every PEQ
 centre. If either peak exceeds 0 dB, the shared input is turned down by that
 amount, equally for both branches so their balance is unchanged. `dsp status`
-and each command reply show it. This is a steady-state bound, not a limiter or
-acoustic driver protection: filter transients can still saturate, so check the
-clip counter. Saturation prevents integer wraparound but
+and each command reply show it. This is a steady-state bound: filter transients
+and virtual-bass harmonics can exceed it. The limiter (on at 0 dBFS by default,
+see below) catches them; anything left saturates and is counted as clips. Saturation prevents integer wraparound but
 clipped HIGH output can still be harmful. The provisional crossover alone does
 not establish safe drive levels for an unmeasured tweeter.
 
 PEQ uses the [RBJ biquad equations documented by W3C](https://www.w3.org/TR/audio-eq-cookbook/).
 Shelves take **Q**, not REW shelf slope S; translate exported settings accordingly.
+
+## Enhancement stages
+
+Three optional stages, each switchable and tuneable per preset. Edits apply to
+the active preset with the usual 10 ms fade; `dsp save` keeps them. Loudness and
+virtual bass are **off** by default. The limiter is **on at 0 dBFS**, so it only
+acts where the output would otherwise hard-clip.
+
+Turn loudness and virtual bass off (or use a preset without them) while taking
+REW measurements, or the measured response will depend on the pot position and
+programme. The limiter at 0 dBFS never touches a −12 dBFS sweep.
+
+Order: mono sum → master × auto headroom → **virtual bass** → **loudness** →
+per-driver filters, PEQ, trim, delay → **limiter** → DAC.
+
+### Loudness compensation (`dsp loud`)
+
+Hearing loses bass (and a little treble) at low listening levels. The boost
+follows the DSP master level (the volume pot, or `dsp master` without one). It
+is zero at or above the reference level and grows by `slope` dB for each dB
+below it, up to the bass maximum. The treble shelf scales in proportion and
+reaches its own maximum at full boost. Snapcast server and phone source volume is applied
+before the DSP and is not included, so leave it high and use the pot.
+
+The shelves are first-order and added in parallel (`x + k·lowpass(x)`), so they
+only ever boost and the boost glides with the pot without resetting filters.
+With reference ≤ 0 dB and slope ≤ 1, master + boost never exceeds 0 dB, so no
+extra headroom is needed.
+
+| Command | Range | Default |
+| --- | --- | --- |
+| `dsp loud on` / `off` | | off |
+| `dsp loud ref <dB>` | −60…0 dB master level with no boost | −20 |
+| `dsp loud slope <dB/dB>` | 0…1 | 0.25 |
+| `dsp loud bass <dB> [Hz]` | 0…12 dB maximum, corner 40…400 Hz | 6 dB, 100 Hz |
+| `dsp loud treble <dB> [Hz]` | 0…12 dB maximum, corner 2000…16000 Hz | 0 dB, 8000 Hz |
+
+`dsp status` shows the bass boost currently applied (`now=+x dB`). Tuning: set
+the pot to the level where the speaker sounds balanced (where you measured it)
+and use that master level as `ref`; then lower the pot and raise `slope` until
+quiet listening keeps its bass without sounding boomy.
+
+### Virtual bass (`dsp vbass`)
+
+Adds harmonics of bass below the woofer's useful limit so the ear infers the
+missing fundamental. Content below the cutoff is normalised by its RMS envelope
+and passed through Chebyshev polynomials, which give exact 2nd and 3rd
+harmonics of a tone in proportion to its level. The harmonic band (cutoff to
+4 × cutoff) is mixed back in. Real sub-bass is not removed; the woofer's
+subsonic high-pass still protects it.
+
+| Command | Range | Default |
+| --- | --- | --- |
+| `dsp vbass on` / `off` | | off |
+| `dsp vbass freq <Hz>` | 40…250 Hz cutoff | 80 |
+| `dsp vbass level <dB>` | −30…+6 dB harmonic level | −6 |
+| `dsp vbass blend <0..1>` | 0 = 2nd harmonic (warmer), 1 = 3rd (tighter) | 0.5 |
+
+Start with the cutoff near the woofer's measured −3 dB point (or the port
+tuning) and the level around −10 dB, then raise it until bass lines stay
+audible on small-speaker-unfriendly tracks. Too much sounds thick or buzzy.
+The harmonics are not included in automatic headroom; the limiter catches
+peaks.
+
+### Limiter (`dsp limit`)
+
+Look-ahead peak limiter on both driver outputs with one shared gain, so the
+tweeter/woofer balance holds while it works. The look-ahead is 32 samples
+(0.73 ms at 44.1 kHz, 0.67 ms at 48 kHz) and adds that latency to both outputs
+while the limiter is on. Gain reaches the required reduction within the
+look-ahead and recovers at the release time. Hard clipping (`clips=`) only
+remains as a last resort.
+
+| Command | Range | Default |
+| --- | --- | --- |
+| `dsp limit on` / `off` | | on |
+| `dsp limit threshold <dBFS>` | −24…0 | 0 |
+| `dsp limit release <ms>` | 10…2000 | 150 |
+
+`dsp status` reports the largest gain reduction since the previous status
+(`maxReduction`). A lower threshold protects the drivers at the cost of
+dynamics; set it from the level where the drivers start to distort or bottom
+out on the bench.
+
+### Processing load
+
+`dsp load` (and `dsp status`) reports the average DSP time since the previous
+report as a share of real time on one core, plus the per-128-frame time and
+budget. `max128FrameBlock` is the worst case including pre-emption by the radio
+stack, so it overstates the DSP's own cost.
 
 ## Complete serial command reference
 
@@ -177,6 +267,8 @@ outside DSP lines. Maximum DSP line length is 191 characters; overflow is discar
 | `dsp <output> peq clear` | Reset all eight slots for that output |
 | `dsp tone <Hz> [dBFS]` | Replace mono programme input; omitted level is −30 dBFS |
 | `dsp tone off` | Fade back to normal programme input |
+| `dsp loud …` / `dsp vbass …` / `dsp limit …` | Enhancement stages; see above |
+| `dsp load` | Average DSP load since the last report |
 | `dsp defaults` | Reset the active preset to its defaults in RAM and turn tone off |
 | `dsp defaults all` | Reset both presets and select `rew` |
 | `dsp save` | Save both presets and the active preset, excluding tone |
@@ -197,13 +289,16 @@ change, without resetting filters. Existing queued I2S audio adds control latenc
 
 ## Persistence and startup
 
-The existing Arduino `Preferences` mechanism stores one 612-byte blob in namespace
-`speaker-dsp`, key `config`, schema 2: both presets, the active preset and the shell
-master. Size, schema, finite ranges, enums and generated coefficients are checked on
-boot. Missing/incompatible/invalid data selects complete defaults. A 232-byte
-schema-1 blob from earlier firmware is migrated into the `original` preset
-(crossover, trims, delays, polarity, mutes, mapping and PEQ 1–6); `rew` gets its
-defaults. Run `dsp save` to write the migrated store. Settings are shared by both sources; source-channel selection continues
+The existing Arduino `Preferences` mechanism stores one 724-byte blob in namespace
+`speaker-dsp`, key `config`, schema 3: both presets (each with its loudness,
+virtual-bass and limiter settings), the active preset and the shell master. Size,
+schema, finite ranges, enums and generated coefficients are checked on boot.
+Missing/incompatible/invalid data selects complete defaults. Older saves are
+migrated by the shared `audio_dsp::loadStore`: a 612-byte schema-2 blob keeps both
+presets' filters, PEQ, trims and delays and gets the enhancement defaults; a
+232-byte schema-1 blob becomes the `original` preset (crossover, trims, delays,
+polarity, mutes, mapping and PEQ 1–6) and `rew` gets its defaults. Run `dsp save`
+to write the migrated store. Settings are shared by both sources; source-channel selection continues
 to use its existing separate store. Tone frequency/level are outside the persisted
 structure. Neither shell edits nor pot movement writes flash. `dsp defaults` does
 not erase the saved configuration; only `dsp save` commits RAM settings. Pot
@@ -239,24 +334,29 @@ channel-routing helper, shell parsing and mocked Preferences restore. They cover
 LR4 magnitude/phase/flat sum over multiple crossover frequencies at 32/44.1/48/96 kHz
 including 3500 Hz; the 75 Hz BW4 subsonic; LR2/BW2; both preset defaults and the
 tweeter delay at 44.1/48 kHz; eight PEQ responses; automatic headroom; preset
-switching without transients; schema-1 migration; semantic mapping; L/R source selection before DSP; averaging;
+switching without transients; schema-1 and schema-2 migration; the limiter
+(threshold, look-ahead latency, transparency); loudness level mapping and shelf
+response; virtual-bass 2nd/3rd harmonic generation; enhancement shell commands; semantic mapping; L/R source selection before DSP; averaging;
 startup/rate mismatch zeros; delays/polarity/mutes; saturation; tone on/off;
 mailbox concurrency; invalid settings; defaults and tone exclusion from storage.
 There was no pre-existing automated test framework. Mocks do not establish real
 flash or DAC behaviour.
 
-The ESP32 engine occupies 1276 internal static bytes. Its two 961-sample float delay
+The ESP32 engine occupies about 2 KB of internal static RAM (`dsp status` prints
+the exact size), including the limiter's 32-sample look-ahead buffers. Its two 961-sample float delay
 lines and 1025-point sine table occupy a separate 11788-byte workspace allocated
 once explicitly in PSRAM before source startup. There is no internal-heap fallback;
 allocation failure holds output at zero. Default zero-delay programme playback does
 not access the external sample buffers. The earlier all-static 12668-byte engine
 exhausted internal RAM and prevented the 8192-byte Snapcast receive task from being
-created on the user's board; this memory-placement fix preserves task/DMA sizes. Config is 300 bytes per preset and the stored blob 612 bytes; each prepared bank is 524 bytes.
+created on the user's board; this memory-placement fix preserves task/DMA sizes. Config is 356 bytes per preset and the stored blob 724 bytes; each prepared bank is 668 bytes.
 The Snapcast routing buffer and processed output buffer each use 512 bytes of
 stack; existing gain-ramp scratch space is retained. The default `rew` preset runs six
 biquads/frame (HIGH LR4, LOW LR4 + BW4); the maximum, both filters at fourth order
 and all sixteen PEQs enabled, is twenty-four. Bypassed PEQs cost no
-filter operations. Coefficients/trigonometry, ADC/I2C, flash and command parsing
+filter operations. Virtual bass adds four biquads, an envelope follower and a
+square root per sample; loudness two one-pole filters; the limiter a 32-entry
+peak scan. `dsp load` reports the average DSP share of one core. Coefficients/trigonometry, ADC/I2C, flash and command parsing
 are outside the sample loop. The audio consumer uses acquire/release publication
 without locks or waits; it retains only the existing I2S write backpressure.
 

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <limits>
 #include <thread>
+#include <vector>
 
 using namespace audio_dsp;
 struct TestEngine : Engine {
@@ -41,6 +42,43 @@ Config lr4(float fc) {
 void run(Engine &e, int16_t *in, int16_t *out, unsigned blocks = 30, unsigned rate = 48000) {
   for (unsigned i=0; i<blocks; ++i) e.process(in, out, 128, rate);
 }
+// Runs a config with an internal test tone and returns `count` samples of one
+// semantic output (HIGH = 0, LOW = 1; map high-left) after settling.
+std::vector<double> capture(const Config &c, float toneHz, float toneDb, unsigned output,
+                            float masterDb = 0, size_t count = 4800, unsigned settle = 150) {
+  Prepared p;
+  const char *error;
+  assert(prepare(c, 48000, toneHz, toneDb, p, error));
+  static TestEngine *e = nullptr;
+  delete e;
+  e = new TestEngine;
+  e->begin(); e->publish(p); e->setMaster(dbGain(masterDb)); e->setAllowed(true);
+  int16_t in[256] = {}, out[256];
+  for (unsigned i = 0; i < settle; ++i) e->process(in, out, 128, 48000);
+  std::vector<double> samples;
+  while (samples.size() < count) {
+    e->process(in, out, 128, 48000);
+    for (unsigned k = 0; k < 128 && samples.size() < count; ++k) samples.push_back(out[2*k+output]);
+  }
+  return samples;
+}
+// Amplitude of one frequency (single-bin DFT over whole periods).
+double amplitude(const std::vector<double> &x, double hz) {
+  Complex sum = 0;
+  for (size_t n = 0; n < x.size(); ++n) sum += x[n]*std::polar(1.0, -2*kPi*hz*n/48000);
+  return 2*abs(sum)/x.size();
+}
+double peakOf(const std::vector<double> &x) {
+  double peak = 0;
+  for (double v : x) peak = std::max(peak, fabs(v));
+  return peak;
+}
+// Schema 1 and 2 layouts, to build blobs as older firmware saved them.
+struct V1Output { float gainDb, delayMs; uint8_t inverted, muted, reserved[2]; Peq peq[6]; };
+struct V1Config { uint32_t schema; float crossoverHz, masterDb; uint8_t highRight, reserved[3]; V1Output output[2]; };
+struct V2Config { uint8_t highRight, reserved[3]; OutputConfig output[2]; };
+struct V2Store { uint32_t schema; float masterDb; uint8_t active, reserved[3]; V2Config presets[kPresets]; };
+static_assert(sizeof(V1Config) == 232 && sizeof(V2Store) == 612, "legacy layouts");
 int main() {
   // LR4: -6.02 dB per branch at Fc, branches in phase, flat magnitude sum.
   for (unsigned rate : {32000u, 44100u, 48000u, 96000u}) {
@@ -204,6 +242,128 @@ int main() {
     for(unsigned k=0;k<128;++k){maxStep=std::max(maxStep,abs(out[2*k+1]-previous));previous=out[2*k+1];}
   }
   assert(maxStep < 200);  // a 100 Hz, 8000-peak sine moves at most ~105 per sample
+  // Enhancement defaults: loudness and virtual bass off, limiter on at 0 dBFS.
+  for (unsigned i = 0; i < kPresets; ++i) {
+    const Config d = presetDefaults(i);
+    assert(!d.loudness.enabled && !d.bass.enabled && d.limiter.enabled && d.limiter.thresholdDb == 0);
+  }
+  c=presetDefaults(0); c.loudness.referenceDb=1; assert(!validate(c,48000,error));
+  c=presetDefaults(0); c.loudness.slope=1.5f; assert(!validate(c,48000,error));
+  c=presetDefaults(0); c.loudness.bassDb=13; assert(!validate(c,48000,error));
+  c=presetDefaults(0); c.bass.cutoffHz=30; assert(!validate(c,48000,error));
+  c=presetDefaults(0); c.bass.blend=1.1f; assert(!validate(c,48000,error));
+  c=presetDefaults(0); c.limiter.thresholdDb=-30; assert(!validate(c,48000,error));
+  c=presetDefaults(0); c.limiter.releaseMs=5; assert(!validate(c,48000,error));
+
+  // Limiter: a 10 kHz tone at -12 dBFS in the tweeter, threshold -20 dBFS.
+  {
+    Config lim = presetDefaults(1); lim.limiter.thresholdDb = -20;
+    const double limited = peakOf(capture(lim, 10000, -12, 0));
+    assert(limited <= 0.1*32768*1.01 && limited > 0.1*32768*0.95);
+    lim.limiter.enabled = 0;
+    const double open = peakOf(capture(lim, 10000, -12, 0));
+    assert(fabs(open - dbGain(-12)*32768) < 0.02*open);
+    printf("limiter: -12 dBFS tone -> %.2f dBFS at a -20 dBFS threshold (%.2f dBFS off)\n",
+        db(limited/32768), db(open/32768));
+  }
+  // Limiter look-ahead adds exactly kLimiterLookahead samples and is transparent
+  // below the threshold.
+  {
+    Config open = presetDefaults(1); open.limiter.enabled = 0;
+    TestEngine a, b; a.begin(); b.begin();
+    a.publish(make(open)); b.publish(make(presetDefaults(1)));
+    a.setAllowed(true); b.setAllowed(true);
+    int16_t z[256] = {}, o[256];
+    run(a,z,o); run(b,z,o);
+    std::vector<int16_t> history(kLimiterLookahead, 0);
+    for (unsigned i = 0; i < 1000; ++i) {
+      int16_t impulse[2] = {int16_t(i==0?20000:0), int16_t(i==0?20000:0)}, x[2], y[2];
+      a.process(impulse,x,1,48000); b.process(impulse,y,1,48000);
+      assert(y[1] == history[i%kLimiterLookahead]); history[i%kLimiterLookahead] = x[1];
+    }
+    assert(b.takeLimiterMinGain() == 1);
+  }
+
+  // Loudness: boost follows the master level below the reference.
+  {
+    Config loud = presetDefaults(1);
+    loud.loudness.enabled = 1; loud.loudness.referenceDb = 0; loud.loudness.slope = 0.2f;
+    loud.loudness.bassDb = 6; loud.loudness.bassHz = 100; loud.loudness.trebleDb = 3;
+    const Prepared lp = make(loud);
+    float bassDb, trebleDb;
+    loudnessBoost(lp, 0, bassDb, trebleDb); assert(bassDb == 0 && trebleDb == 0);
+    loudnessBoost(lp, -10, bassDb, trebleDb); assert(fabs(bassDb-2) < 1e-4 && fabs(trebleDb-1) < 1e-4);
+    loudnessBoost(lp, -60, bassDb, trebleDb); assert(bassDb == 6 && trebleDb == 3);
+    loud.loudness.trebleDb = 0;
+    // At -30 dB master the bass shelf is at its full +6 dB: compare a 30 Hz
+    // tone with loudness on and off against the one-pole shelf response.
+    const double on = peakOf(capture(loud, 30, -12, 1, -30));
+    loud.loudness.enabled = 0;
+    const double off = peakOf(capture(loud, 30, -12, 1, -30));
+    const double a = 1 - exp(-2*kPi*100/48000.0), k = dbGain(6) - 1;
+    const Complex z = std::polar(1.0, -2*kPi*30/48000.0);
+    const double expected = abs(1.0 + k*a/(1.0 - (1-a)*z));
+    assert(fabs(db(on/off) - db(expected)) < 0.15);
+    printf("loudness: 30 Hz at -30 dB master boosted %.2f dB (expected %.2f dB)\n", db(on/off), db(expected));
+  }
+
+  // Virtual bass: a 40 Hz tone gains a 2nd (blend 0) or 3rd (blend 1) harmonic.
+  {
+    Config vb = presetDefaults(1);
+    vb.bass.cutoffHz = 80; vb.bass.levelDb = 0;
+    const auto dry = capture(vb, 40, -12, 1);
+    vb.bass.enabled = 1; vb.bass.blend = 0;
+    const auto second = capture(vb, 40, -12, 1);
+    vb.bass.blend = 1;
+    const auto third = capture(vb, 40, -12, 1);
+    const double f0 = amplitude(dry, 40);
+    assert(db(amplitude(dry, 80)/f0) < -50 && db(amplitude(dry, 120)/f0) < -50);
+    const double h2 = db(amplitude(second, 80)/f0), h2x = db(amplitude(second, 120)/f0);
+    const double h3 = db(amplitude(third, 120)/f0), h3x = db(amplitude(third, 80)/f0);
+    printf("virtual bass: 2nd %.1f dB (3rd %.1f dB) | 3rd %.1f dB (2nd %.1f dB) re 40 Hz\n", h2, h2x, h3, h3x);
+    assert(h2 > -6 && h2 < -1 && h2x < -20);
+    assert(h3 > -6 && h3 < 0 && h3x < -20);
+    assert(fabs(db(amplitude(second, 40)/f0)) < 0.5);
+  }
+
+  // Saved settings: current schema loads; schema 1 and 2 migrate.
+  {
+    Store current = storeDefaults(), out = storeDefaults();
+    current.presets[0].output[1].gainDb = -3; current.presets[0].loudness.enabled = 1;
+    assert(loadStore(&current, sizeof(current), 44100, out) == LoadResult::Loaded);
+    assert(memcmp(&out, &current, sizeof(Store)) == 0);
+    V2Store v2;
+    memset(&v2, 0, sizeof(v2));
+    v2.schema = 2; v2.masterDb = -5; v2.active = 1;
+    for (unsigned i = 0; i < kPresets; ++i) {
+      const Config d = presetDefaults(i);
+      v2.presets[i].highRight = d.highRight;
+      for (unsigned ch = 0; ch < 2; ++ch) v2.presets[i].output[ch] = d.output[ch];
+    }
+    v2.presets[0].output[1].gainDb = -3; v2.presets[0].output[0].delayMs = 0;
+    assert(loadStore(&v2, sizeof(v2), 44100, out) == LoadResult::Migrated);
+    assert(out.schema == kSchema && out.active == 1 && out.masterDb == -5);
+    assert(out.presets[0].output[1].gainDb == -3 && out.presets[0].output[0].delayMs == 0);
+    assert(out.presets[0].output[1].highpassHz == 75 && out.presets[1].output[0].highpassHz == 2400);
+    assert(out.presets[0].limiter.enabled && !out.presets[0].loudness.enabled && !out.presets[1].bass.enabled);
+    V1Config v1;
+    memset(&v1, 0, sizeof(v1));
+    v1.schema = 1; v1.crossoverHz = 2100; v1.masterDb = -10;
+    for (unsigned ch = 0; ch < 2; ++ch) for (auto &q : v1.output[ch].peq) q = Peq{};
+    v1.output[0].gainDb = -2; v1.output[1].inverted = 1;
+    assert(loadStore(&v1, sizeof(v1), 44100, out) == LoadResult::Migrated);
+    assert(out.active == 0 && out.masterDb == -10 && out.presets[1].output[0].highpassHz == 2100);
+    assert(out.presets[1].output[1].lowpassHz == 2100 && out.presets[1].output[0].gainDb == -2);
+    assert(out.presets[1].output[1].inverted == 1 && out.presets[0].output[0].highpassHz == 3500);
+    const Store before = out;
+    v2.schema = 3;
+    assert(loadStore(&v2, sizeof(v2), 44100, out) == LoadResult::Invalid);
+    assert(loadStore(&v2, 100, 44100, out) == LoadResult::Invalid);
+    current.presets[1].limiter.releaseMs = 1;  // out of range
+    assert(loadStore(&current, sizeof(current), 44100, out) == LoadResult::Invalid);
+    assert(memcmp(&out, &before, sizeof(Store)) == 0);
+  }
+
   // Stress the single-producer mailbox while the audio consumer runs.
   TestEngine concurrent; concurrent.begin(); concurrent.setAllowed(true);
   std::atomic<bool> done{false};

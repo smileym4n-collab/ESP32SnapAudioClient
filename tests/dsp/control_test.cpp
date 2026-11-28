@@ -46,6 +46,27 @@ int main() {
   assert(Serial.output.find("ref=0x10 dacSrc=0x10 P=1 J=32 D=0 R=2 DDSP=2 DDAC=16 DNCP=4 DOSR=8 IDAC=1024 flex=0x1A")!=std::string::npos);
   // Playback has not started in this host test, so both soft-mute bits remain set.
   assert(Serial.output.find("mute=0x11 format=0x00 volumeL=0x30 volumeR=0x30")!=std::string::npos);
+  // Enhancement stages are per preset, switchable and range-checked.
+  cmd("dsp preset rew");
+  cmd("dsp loud on");cmd("dsp loud ref -25");cmd("dsp loud slope 0.3");cmd("dsp loud bass 5 120");cmd("dsp loud treble 2 7000");
+  assert(config().loudness.enabled && config().loudness.referenceDb==-25 && config().loudness.slope==0.3f);
+  assert(config().loudness.bassDb==5 && config().loudness.bassHz==120 && config().loudness.trebleDb==2 && config().loudness.trebleHz==7000);
+  cmd("dsp vbass on");cmd("dsp vbass freq 90");cmd("dsp vbass level -8");cmd("dsp vbass blend 0.3");
+  assert(config().bass.enabled && config().bass.cutoffHz==90 && config().bass.levelDb==-8 && config().bass.blend==0.3f);
+  cmd("dsp limit threshold -3");cmd("dsp limit release 300");cmd("dsp limit off");
+  assert(!config().limiter.enabled && config().limiter.thresholdDb==-3 && config().limiter.releaseMs==300);
+  assert(!store.presets[1].loudness.enabled && !store.presets[1].bass.enabled && store.presets[1].limiter.enabled);
+  const auto tuned=store;
+  for(const char *bad : {"dsp loud ref 3","dsp loud slope 2","dsp loud bass 20","dsp loud treble 3 500",
+      "dsp vbass freq 20","dsp vbass level 9","dsp vbass blend 2","dsp limit threshold -40",
+      "dsp limit release 1","dsp loud maybe","dsp vbass"}) cmd(bad);
+  assert(sameStore(tuned,store));
+  cmd("dsp status");
+  assert(Serial.output.find("loudness=on ref=-25.0 dB")!=std::string::npos);
+  assert(Serial.output.find("vbass=on cutoff=90 Hz")!=std::string::npos);
+  assert(Serial.output.find("limiter=off threshold=-3.0 dBFS")!=std::string::npos);
+  cmd("dsp save");cmd("dsp defaults all");begin(false);assert(sameStore(tuned,store));
+  cmd("dsp defaults all");cmd("dsp preset original");
   // A woofer high-pass at or above its low-pass is rejected.
   cmd("dsp preset rew");const auto rew=store;
   cmd("dsp low hpf 5000");assert(sameStore(rew,store));
@@ -53,7 +74,10 @@ int main() {
   savedConfig[0]=99;store=Store{};begin(false);assert(sameStore(store,storeDefaults()));
   savedConfig.resize(3);store=Store{};begin(false);assert(sameStore(store,storeDefaults()));
   // A schema-1 blob (232 bytes) migrates into the 'original' preset; rew keeps defaults.
-  LegacyConfigV1 legacy;
+  struct V1Output { float gainDb, delayMs; uint8_t inverted, muted, reserved[2]; Peq peq[6]; };
+  struct V1Config { uint32_t schema; float crossoverHz, masterDb; uint8_t highRight, reserved[3]; V1Output output[2]; };
+  static_assert(sizeof(V1Config) == 232, "schema 1 layout");
+  V1Config legacy;
   memset(&legacy,0,sizeof(legacy));
   legacy.schema=1;legacy.crossoverHz=2100;legacy.masterDb=-10;
   legacy.output[0].gainDb=-2;legacy.output[1].delayMs=0.5f;legacy.output[1].inverted=1;
@@ -66,6 +90,7 @@ int main() {
   assert(store.presets[1].output[0].gainDb==-2 && store.presets[1].output[1].inverted==1);
   assert(store.presets[1].output[1].peq[5].enabled && !store.presets[1].output[1].peq[6].enabled);
   const Store defaults=storeDefaults();
+  assert(store.presets[1].limiter.enabled && !store.presets[1].loudness.enabled);
   assert(memcmp(&store.presets[0],&defaults.presets[0],sizeof(Config))==0);
   savedConfig.clear();store=Store{};begin(false);
   int16_t silence[256]={}, output[256];

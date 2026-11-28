@@ -153,6 +153,32 @@ dsp high peq clear
 `off` preserves the filter parameters; `clear` replaces them with the flat
 default definition.
 
+## Loudness, virtual bass and limiter
+
+Each preset has three optional stages. Loudness and virtual bass are off by
+default; the limiter is on at 0 dBFS, where it only replaces hard clipping.
+Switch loudness and virtual bass off while measuring with REW.
+
+```text
+dsp loud on
+dsp loud ref -20          # master level (pot) with no boost
+dsp loud slope 0.25       # dB of bass boost per dB below the reference
+dsp loud bass 6 100       # maximum bass boost and shelf corner
+dsp loud treble 2 8000    # maximum treble boost and corner (0 = none)
+dsp vbass on
+dsp vbass freq 80         # harmonics for content below this
+dsp vbass level -10       # harmonic level
+dsp vbass blend 0.5       # 0 = 2nd harmonic, 1 = 3rd
+dsp limit threshold -1    # dBFS
+dsp limit release 150     # ms
+dsp limit off
+dsp load                  # average DSP load
+```
+
+`dsp status` shows the bass boost currently applied by loudness and the
+limiter's largest gain reduction since the previous status. Ranges, the
+signal order and tuning advice are in [speaker-dsp.md](speaker-dsp.md#enhancement-stages).
+
 ## Master level and test tones
 
 The volume-pot wiper is mapped to GPIO35 and owns the common master

@@ -9,11 +9,12 @@ Dedicated build for the TPA3126 active-speaker PCB. This build is not compatible
 - API additions: `hardware`, `supply.voltage`, `amplifier.state` / `amplifier.fault` and `capabilities.supply_telemetry`.
 - Not hardware-verified. `VERSION` stays `2.4.0`; no tag or push.
 - DSP engine shared with ESP32BTAudioClient: `rew` default preset (3500 Hz LR4, 75 Hz BW4 woofer subsonic, 0.04167 ms tweeter delay) and `original` preset (2400 Hz LR4). Per-branch HPF/LPF, 8 PEQ bands, automatic headroom, `dsp preset`, `delayus` and `defaults all`. Saved settings move to schema 2 (612 bytes); a schema-1 save is migrated into `original`. The `rew` values come from a different board and tweeter; re-measure with REW here.
+- DSP enhancement stages per preset: loudness compensation following the pot (`dsp loud`), virtual bass (`dsp vbass`) and a look-ahead limiter (`dsp limit`, on at 0 dBFS). Loudness and virtual bass default to off. `dsp load` reports average DSP load. Settings move to schema 3 (724 bytes); schema-1 and schema-2 saves migrate.
 
 - The PCM5122 is controlled by a software I2C master at 50 kHz, with recovery, retries and detailed failure logging. New diagnostics: `dsp scan`, `dsp i2ctest` and `dsp dac init`.
 - Bench, 2026-11-10: after the U2 joints were reflowed and cleaned, the DAC configured at boot (`0x4C`, PLL on, power state 5 run). The amplifier went `dac-released` → `enabled-muted` → `playing` with no fault. Real drivers, scope timing and fault injection are still pending.
 
-Validation: `pio run` passed and `python3 scripts/test_dsp.py` passed. Built firmware image: `2080784` bytes. Linked flash usage: `2074205` / `6553600` bytes. Static RAM: `73984` / `327680` bytes.
+Validation: `pio run` passed and `python3 scripts/test_dsp.py` passed. Built firmware image: `2088272` bytes. Linked flash usage: `2081701` / `6553600` bytes. Static RAM: `75576` / `327680` bytes.
 
 Manual checklist: the full checklist is in [docs/tpa3126-board.md](docs/tpa3126-board.md). Verify the safe boot state, the SDZ→MUTE timing on a scope, PCM5122 run state, pot calibration, LED polarity, pop-free mode-switch and OTA restarts, and fault latching with `amp clear`.
 

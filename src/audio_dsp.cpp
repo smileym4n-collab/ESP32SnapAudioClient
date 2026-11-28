@@ -1,6 +1,7 @@
 #include "audio_dsp.h"
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 
 namespace audio_dsp {
 const char *const kPresetNames[kPresets] = {"rew", "original"};
@@ -30,9 +31,9 @@ Biquad pass(double hz, unsigned rate, bool high, double q) {
   const double b = high ? (1+c)/2 : (1-c)/2;
   return normalized(b, high ? -2*b : 2*b, b, 1+a, -2*c, 1-a);
 }
+constexpr double kButterworth2 = 0.70710678118654752;
 // Appends the sections for one high-pass or low-pass alignment.
 void addPass(PassType type, float hz, unsigned rate, bool high, Biquad *filters, unsigned &count) {
-  constexpr double kButterworth2 = 0.70710678118654752;
   switch (type) {
     case PassType::Off:
       return;
@@ -93,6 +94,36 @@ float cascadeMagnitude(const Biquad *filters, unsigned count, float hz, unsigned
   return magnitude;
 }
 bool validPass(PassType type) { return unsigned(type) <= unsigned(PassType::BW4); }
+// One-pole low-pass coefficient for a -3 dB corner at hz.
+float onePole(double hz, unsigned rate) { return float(1 - exp(-2*kPi*hz/rate)); }
+// Smoothing coefficient for an exponential time constant in seconds.
+float smoothing(double seconds, unsigned rate) { return float(1 - exp(-1/(seconds*rate))); }
+
+// Schema 1 (firmware before presets): one 2400 Hz LR4 config, 6 PEQ slots.
+struct LegacyOutputV1 {
+  float gainDb, delayMs;
+  uint8_t inverted, muted, reserved[2];
+  Peq peq[6];
+};
+struct LegacyConfigV1 {
+  uint32_t schema;
+  float crossoverHz, masterDb;
+  uint8_t highRight, reserved[3];
+  LegacyOutputV1 output[2];
+};
+static_assert(sizeof(LegacyConfigV1) == 232, "schema 1 blob layout");
+// Schema 2: two presets of filters/PEQ/trim only (no enhancement stages).
+struct LegacyConfigV2 {
+  uint8_t highRight, reserved[3];
+  OutputConfig output[2];
+};
+struct LegacyStoreV2 {
+  uint32_t schema;
+  float masterDb;
+  uint8_t active, reserved[3];
+  LegacyConfigV2 presets[kPresets];
+};
+static_assert(sizeof(LegacyStoreV2) == 612, "schema 2 blob layout");
 }  // namespace
 
 float dbGain(float db) { return powf(10, db/20); }
@@ -146,7 +177,23 @@ bool validate(const Config &c, unsigned rate, const char *&error) {
       if (error) return false;
     }
   }
-  return true;
+  const Loudness &l = c.loudness;
+  const VirtualBass &b = c.bass;
+  const Limiter &m = c.limiter;
+  // Reference <= 0 dB and slope <= 1 keep (master + boost) <= 0 dB, so loudness
+  // never needs extra headroom.
+  if (l.enabled > 1 || b.enabled > 1 || m.enabled > 1) error = "invalid enhancement state";
+  else if (!inRange(l.referenceDb, -60, 0)) error = "loudness reference must be -60..0 dB";
+  else if (!inRange(l.slope, 0, 1)) error = "loudness slope must be 0..1 dB/dB";
+  else if (!inRange(l.bassDb, 0, 12) || !inRange(l.trebleDb, 0, 12)) error = "loudness boost must be 0..12 dB";
+  else if (!inRange(l.bassHz, 40, 400)) error = "loudness bass corner must be 40..400 Hz";
+  else if (!inRange(l.trebleHz, 2000, fminf(16000, rate*0.45f))) error = "loudness treble corner must be 2000..16000 Hz";
+  else if (!inRange(b.cutoffHz, 40, 250)) error = "virtual bass cutoff must be 40..250 Hz";
+  else if (!inRange(b.levelDb, -30, 6)) error = "virtual bass level must be -30..+6 dB";
+  else if (!inRange(b.blend, 0, 1)) error = "virtual bass blend must be 0..1";
+  else if (!inRange(m.thresholdDb, -24, 0)) error = "limiter threshold must be -24..0 dBFS";
+  else if (!inRange(m.releaseMs, 10, 2000)) error = "limiter release must be 10..2000 ms";
+  return error == nullptr;
 }
 
 bool validate(const Store &s, unsigned rate, const char *&error) {
@@ -157,6 +204,50 @@ bool validate(const Store &s, unsigned rate, const char *&error) {
   if (error) return false;
   for (const auto &preset : s.presets) if (!validate(preset, rate, error)) return false;
   return true;
+}
+
+LoadResult loadStore(const void *blob, size_t length, unsigned rate, Store &out) {
+  const char *error = nullptr;
+  Store s;
+  LoadResult result = LoadResult::Invalid;
+  if (length == sizeof(Store)) {
+    memcpy(&s, blob, sizeof(s));
+    result = LoadResult::Loaded;
+  } else if (length == sizeof(LegacyStoreV2)) {
+    LegacyStoreV2 old;
+    memcpy(&old, blob, sizeof(old));
+    if (old.schema != 2) return LoadResult::Invalid;
+    s = storeDefaults();
+    s.masterDb = old.masterDb;
+    s.active = old.active;
+    for (unsigned i = 0; i < kPresets; ++i) {
+      s.presets[i].highRight = old.presets[i].highRight;
+      for (unsigned ch = 0; ch < 2; ++ch) s.presets[i].output[ch] = old.presets[i].output[ch];
+    }
+    result = LoadResult::Migrated;
+  } else if (length == sizeof(LegacyConfigV1)) {
+    // A schema-1 tuning becomes the "original" preset; "rew" gets defaults.
+    LegacyConfigV1 old;
+    memcpy(&old, blob, sizeof(old));
+    if (old.schema != 1) return LoadResult::Invalid;
+    s = storeDefaults();
+    Config &c = s.presets[1];
+    c.highRight = old.highRight;
+    c.output[0].highpassHz = old.crossoverHz;
+    c.output[1].lowpassHz = old.crossoverHz;
+    for (unsigned ch = 0; ch < 2; ++ch) {
+      c.output[ch].gainDb = old.output[ch].gainDb;
+      c.output[ch].delayMs = old.output[ch].delayMs;
+      c.output[ch].inverted = old.output[ch].inverted;
+      c.output[ch].muted = old.output[ch].muted;
+      for (unsigned i = 0; i < 6; ++i) c.output[ch].peq[i] = old.output[ch].peq[i];
+    }
+    s.masterDb = old.masterDb;
+    result = LoadResult::Migrated;
+  }
+  if (result == LoadResult::Invalid || !validate(s, rate, error)) return LoadResult::Invalid;
+  out = s;
+  return result;
 }
 
 float peakGain(const Prepared &p, unsigned ch, const Config &c) {
@@ -173,6 +264,17 @@ float peakGain(const Prepared &p, unsigned ch, const Config &c) {
     if (q.enabled) peak = fmaxf(peak, cascadeMagnitude(p.filters[ch], p.filterCount[ch], q.frequency, p.rate));
   }
   return peak*fabsf(p.gains[ch]);
+}
+
+void loudnessBoost(const Prepared &p, float masterDb, float &bassDb, float &trebleDb) {
+  bassDb = trebleDb = 0;
+  if (!p.loudness) return;
+  const float top = fmaxf(p.loudBassDb, p.loudTrebleDb);
+  if (top <= 0) return;
+  // Fraction of full boost; the larger of the two maxima is reached at slope*dB.
+  const float fraction = clamp((p.loudRefDb - masterDb)*p.loudSlope/top, 0, 1);
+  bassDb = fraction*p.loudBassDb;
+  trebleDb = fraction*p.loudTrebleDb;
 }
 
 bool prepare(const Config &c, unsigned rate, float toneHz, float toneDb,
@@ -205,6 +307,35 @@ bool prepare(const Config &c, unsigned rate, float toneHz, float toneDb,
   }
   const float peak = fmaxf(peakGain(out, 0, c), peakGain(out, 1, c));
   out.headroom = peak > 1.0001f ? 1/peak : 1;
+
+  const Loudness &l = c.loudness;
+  out.loudness = l.enabled;
+  out.loudRefDb = l.referenceDb; out.loudSlope = l.slope;
+  out.loudBassDb = l.bassDb; out.loudTrebleDb = l.trebleDb;
+  out.loudBassA = onePole(l.bassHz, rate);
+  out.loudTrebleA = onePole(l.trebleHz, rate);
+  out.loudSmooth = smoothing(0.050, rate);
+
+  const VirtualBass &b = c.bass;
+  out.bass = b.enabled;
+  out.bassIn[0] = pass(b.cutoffHz/4, rate, true, kButterworth2);
+  out.bassIn[1] = pass(b.cutoffHz, rate, false, kButterworth2);
+  out.bassOut[0] = pass(b.cutoffHz, rate, true, kButterworth2);
+  out.bassOut[1] = pass(b.cutoffHz*4, rate, false, kButterworth2);
+  for (const auto &q : {out.bassIn[0], out.bassIn[1], out.bassOut[0], out.bassOut[1]}) {
+    if (!stable(q)) { error = "unstable virtual bass coefficients"; return false; }
+  }
+  out.bassGain = dbGain(b.levelDb);
+  out.bassH2 = 1 - b.blend;
+  out.bassH3 = b.blend;
+  out.bassPowerA = smoothing(0.040, rate);
+
+  const Limiter &m = c.limiter;
+  out.limiter = m.enabled;
+  out.limitThreshold = fminf(dbGain(m.thresholdDb), 32767.0f/32768);
+  // Reaches 99.3% of the required reduction within the look-ahead window.
+  out.limitAttack = float(1 - exp(-5.0/kLimiterLookahead));
+  out.limitRelease = smoothing(m.releaseMs/1000, rate);
   return true;
 }
 bool Engine::begin(Workspace *workspace) {
@@ -226,6 +357,34 @@ float Engine::filter(float x, const Biquad &c, State &s) {
   s.z2 = c.b2*x - c.a2*y;
   return y;
 }
+void Engine::reset() {
+  for (auto &channel : state_) for (auto &s : channel) s = {};
+  for (auto &s : bassState_) s = {};
+  memset(workspace_->delay, 0, sizeof(workspace_->delay));
+  memset(limitDelay_, 0, sizeof(limitDelay_));
+  memset(limitPeak_, 0, sizeof(limitPeak_));
+  position_ = limitPosition_ = 0;
+  phase_ = 0;
+  loudLow_ = loudHigh_ = loudBassK_ = loudTrebleK_ = 0;
+  loudSettle_ = true;
+  bassPower_ = 0;
+  limitGain_ = 1;
+}
+float Engine::virtualBass(float x) {
+  // Band below the cutoff, normalised by its RMS envelope (a sine maps to unit
+  // amplitude), so the Chebyshev terms give harmonics proportional to level.
+  float band = filter(x, active_.bassIn[0], bassState_[0]);
+  band = filter(band, active_.bassIn[1], bassState_[1]);
+  bassPower_ += active_.bassPowerA*(band*band - bassPower_);
+  const float envelope = sqrtf(2*bassPower_);
+  const float u = envelope > 1e-7f ? clamp(band/envelope, -1, 1) : 0;
+  const float u2 = u*u;
+  // T2(u) = 2u^2 - 1 (2nd harmonic), T3(u) = 4u^3 - 3u (3rd harmonic).
+  float harmonics = envelope*(active_.bassH2*(2*u2 - 1) + active_.bassH3*(4*u2 - 3)*u);
+  harmonics = filter(harmonics, active_.bassOut[0], bassState_[2]);
+  harmonics = filter(harmonics, active_.bassOut[1], bassState_[3]);
+  return harmonics*active_.bassGain;
+}
 void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsigned rate) {
   if (!workspace_) {
     memset(output, 0, frames*4);
@@ -237,10 +396,7 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
   if (changing && envelope_ == 0) {
     active_ = mailbox_;
     pending_.store(false, std::memory_order_release);
-    for (auto &channel : state_) for (auto &s : channel) s = {};
-    memset(delay, 0, sizeof(delay));
-    position_ = 0;
-    phase_ = 0;
+    reset();
     appliedRate_.store(active_.rate, std::memory_order_relaxed);
     changing = false;
   }
@@ -253,12 +409,29 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
   const float step = 1.0f/(rate*0.010f);
   const float masterStep = 1.0f/(rate*0.020f);
   const float target = masterTarget_.load(std::memory_order_relaxed);
+  // Loudness targets follow the master target once per block; the shelf gains
+  // then glide per sample, so pot movement never resets or clicks the filters.
+  float bassTarget = loudBassK_, trebleTarget = loudTrebleK_;
+  // A muted/gated master holds the last boost, so un-muting does not start
+  // from the full low-level boost.
+  if (active_.loudness && target > 1e-5f) {
+    float bassDb, trebleDb;
+    loudnessBoost(active_, 20*log10f(target), bassDb, trebleDb);
+    bassTarget = dbGain(bassDb) - 1;
+    trebleTarget = dbGain(trebleDb) - 1;
+    if (loudSettle_) { loudBassK_ = bassTarget; loudTrebleK_ = trebleTarget; loudSettle_ = false; }
+    loudBassDb_.store(bassDb, std::memory_order_relaxed);
+  } else if (!active_.loudness) {
+    loudBassDb_.store(0, std::memory_order_relaxed);
+  }
   uint32_t clips = 0;
+  float limitMin = 1;
   for (size_t i = 0; i < frames; ++i) {
     envelope_ = clamp(envelope_ + (changing ? -step : step), 0, 1);
     master_ += clamp(target-master_, -masterStep, masterStep);
-    // Duplicated selected Snapcast channel averages to itself. Bluetooth and
-    // Snapcast Stereo explicitly average, avoiding the +6 dB of unscaled L+R.
+    // Sources arrive as stereo and are averaged to mono (0.5L + 0.5R), avoiding
+    // the +6 dB of unscaled L+R. Duplicated L/R (a selected Snapcast channel or a
+    // mono alert) averages to itself.
     float mono = (float(stereo[i*2])*0.5f + float(stereo[i*2+1])*0.5f)/32768;
     if (active_.toneStep > 0) {
       const unsigned index = unsigned(phase_);
@@ -267,6 +440,16 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
       if (phase_ >= 1024) phase_ -= 1024;
     }
     mono *= master_*active_.headroom;
+    if (active_.bass) mono += virtualBass(mono);
+    if (active_.loudness) {
+      // y = x + kB*LP1(x) + kT*HP1(x): both terms have non-negative real part,
+      // so the shelves only ever boost (no dips at the corners).
+      loudBassK_ += (bassTarget - loudBassK_)*active_.loudSmooth;
+      loudTrebleK_ += (trebleTarget - loudTrebleK_)*active_.loudSmooth;
+      loudLow_ += active_.loudBassA*(mono - loudLow_);
+      loudHigh_ += active_.loudTrebleA*(mono - loudHigh_);
+      mono += loudBassK_*loudLow_ + loudTrebleK_*(mono - loudHigh_);
+    }
     float semantic[2];
     for (unsigned ch = 0; ch < 2; ++ch) {
       float x = mono;
@@ -280,16 +463,35 @@ void Engine::process(const int16_t *stereo, int16_t *output, size_t frames, unsi
         delay[ch][position_] = x;
         x = delay[ch][(position_+kDelaySamples-active_.delays[ch])%kDelaySamples];
       }
-      semantic[ch] = x*envelope_;
+      semantic[ch] = x;
     }
     if (++position_ == kDelaySamples) position_ = 0;
+    if (active_.limiter) {
+      // Required gain over the look-ahead window (including the outgoing
+      // sample), approached with a fast attack and the configured release.
+      float peak = fmaxf(fabsf(semantic[0]), fabsf(semantic[1]));
+      for (unsigned k = 0; k < kLimiterLookahead; ++k) peak = fmaxf(peak, limitPeak_[k]);
+      const float required = peak > active_.limitThreshold ? active_.limitThreshold/peak : 1;
+      limitGain_ += (required - limitGain_)*(required < limitGain_ ? active_.limitAttack : active_.limitRelease);
+      limitPeak_[limitPosition_] = fmaxf(fabsf(semantic[0]), fabsf(semantic[1]));
+      for (unsigned ch = 0; ch < 2; ++ch) {
+        const float delayed = limitDelay_[ch][limitPosition_];
+        limitDelay_[ch][limitPosition_] = semantic[ch];
+        semantic[ch] = delayed*limitGain_;
+      }
+      if (++limitPosition_ == kLimiterLookahead) limitPosition_ = 0;
+      limitMin = fminf(limitMin, limitGain_);
+    }
     for (unsigned lr = 0; lr < 2; ++lr) {
-      float x = semantic[active_.highRight ? 1-lr : lr];
+      float x = semantic[active_.highRight ? 1-lr : lr]*envelope_;
       if (x > 32767.0f/32768 || x < -1) ++clips;
       x = clamp(x, -1, 32767.0f/32768);
       output[i*2+lr] = int16_t(x*32768);
     }
   }
   if (clips) clips_.fetch_add(clips, std::memory_order_relaxed);
+  float previous = limiterMin_.load(std::memory_order_relaxed);
+  while (limitMin < previous &&
+         !limiterMin_.compare_exchange_weak(previous, limitMin, std::memory_order_relaxed)) {}
 }
 }  // namespace audio_dsp

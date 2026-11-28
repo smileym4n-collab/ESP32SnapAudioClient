@@ -28,7 +28,7 @@ Config &config() { return store.presets[store.active]; }
 float appliedHeadroom = 1;
 std::atomic<unsigned> requestedRate{48000}, route{0};
 std::atomic<bool> validFormat{true}, started{false};
-std::atomic<uint32_t> maxBlockUs{0};
+std::atomic<uint32_t> maxBlockUs{0}, busyUs{0}, busyFrames{0};
 unsigned compiledRate = 0;
 bool bluetooth = false, dirty = true, dacConfigured = false, dacOkay = true, dacMuted = true;
 bool preparedValid = false;
@@ -45,38 +45,6 @@ bool potLogEnabled = true;
 const char *configState = "defaults";
 const char *types[] = {"peak", "lowshelf", "highshelf", "notch"};
 const char *passTypes[] = {"off", "lr2", "bw2", "lr4", "bw4"};
-
-// Schema 1 (firmware before presets): one 2400 Hz LR4 config, 6 PEQ slots.
-struct LegacyOutputV1 {
-  float gainDb, delayMs;
-  uint8_t inverted, muted, reserved[2];
-  Peq peq[6];
-};
-struct LegacyConfigV1 {
-  uint32_t schema;
-  float crossoverHz, masterDb;
-  uint8_t highRight, reserved[3];
-  LegacyOutputV1 output[2];
-};
-static_assert(sizeof(LegacyConfigV1) == 232, "schema 1 blob layout");
-
-// A saved schema-1 tuning becomes the "original" preset; "rew" gets defaults.
-Store migrate(const LegacyConfigV1 &old) {
-  Store s = storeDefaults();
-  Config &c = s.presets[1];
-  c.highRight = old.highRight;
-  c.output[0].highpassHz = old.crossoverHz;
-  c.output[1].lowpassHz = old.crossoverHz;
-  for (unsigned ch = 0; ch < 2; ++ch) {
-    c.output[ch].gainDb = old.output[ch].gainDb;
-    c.output[ch].delayMs = old.output[ch].delayMs;
-    c.output[ch].inverted = old.output[ch].inverted;
-    c.output[ch].muted = old.output[ch].muted;
-    for (unsigned i = 0; i < 6; ++i) c.output[ch].peq[i] = old.output[ch].peq[i];
-  }
-  s.masterDb = old.masterDb;
-  return s;
-}
 
 int lastI2cError = 0;
 int lastI2cRegister = -1;
@@ -289,6 +257,33 @@ void hardwareBegin() {
     masterDb = -80;  // never start at full volume while awaiting first ADC read
   }
 }
+// Average DSP time since the previous report, as a share of real time on one core.
+void loadReport() {
+  const uint32_t us = busyUs.exchange(0), frames = busyFrames.exchange(0);
+  const unsigned rate = requestedRate.load();
+  if (!frames || !rate) {
+    Serial.println("[dsp] load: no audio processed since the last report");
+    return;
+  }
+  const float realUs = frames*1e6f/rate;
+  Serial.printf("[dsp] load avg=%.1f%% of one core (%.0f us per 128 frames, budget %.0f us) over %.1f s\n",
+      100*us/realUs, us*128.0f/frames, 128e6f/rate, realUs/1e6f);
+}
+
+void enhancementStatus(const Config &c) {
+  const Loudness &l = c.loudness;
+  const VirtualBass &b = c.bass;
+  const Limiter &m = c.limiter;
+  Serial.printf("[dsp] loudness=%s ref=%.1f dB slope=%.2f bass=+%.1f dB @%.0f Hz treble=+%.1f dB @%.0f Hz now=+%.1f dB bass\n",
+      l.enabled ? "on" : "off", l.referenceDb, l.slope, l.bassDb, l.bassHz, l.trebleDb, l.trebleHz,
+      engine.loudnessBassDb());
+  Serial.printf("[dsp] vbass=%s cutoff=%.0f Hz level=%.1f dB blend=%.2f (0=2nd, 1=3rd harmonic)\n",
+      b.enabled ? "on" : "off", b.cutoffHz, b.levelDb, b.blend);
+  Serial.printf("[dsp] limiter=%s threshold=%.1f dBFS release=%.0f ms lookahead=%u samples maxReduction=%.2f dB\n",
+      m.enabled ? "on" : "off", m.thresholdDb, m.releaseMs, kLimiterLookahead,
+      -20*log10f(fmaxf(engine.takeLimiterMinGain(), 1e-6f)));
+}
+
 void status() {
   const unsigned rate = requestedRate.load();
   const Config &c = config();
@@ -307,6 +302,8 @@ void status() {
       outputReadyState ? "yes" : "no", toneHz, toneDb);
   Serial.printf("[dsp] clips=%lu max128FrameBlock=%lu us engine=%u bytes\n",
       (unsigned long)engine.clipped(), (unsigned long)maxBlockUs.load(), unsigned(sizeof(engine)));
+  loadReport();
+  enhancementStatus(c);
   for (unsigned ch = 0; ch < 2; ++ch) {
     const auto &o = c.output[ch];
     const long samples = lroundf(o.delayMs*rate/1000);
@@ -424,7 +421,10 @@ void help() {
   Serial.println("dsp high|low peq <1..8> peak|lowshelf|highshelf <Hz> <Q> <dB>");
   Serial.println("dsp high|low peq <1..8> notch <Hz> <Q>");
   Serial.println("dsp high|low peq <1..8> on|off|clear | peq clear");
-  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off");
+  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | load");
+  Serial.println("dsp loud on|off | ref <-60..0 dB> | slope <0..1> | bass <0..12 dB> [Hz] | treble <0..12 dB> [Hz]");
+  Serial.println("dsp vbass on|off | freq <40..250 Hz> | level <-30..6 dB> | blend <0..1>");
+  Serial.println("dsp limit on|off | threshold <-24..0 dBFS> | release <10..2000 ms>");
 }
 bool number(const char *s, float &value) {
   if (!s || !*s) return false;
@@ -454,24 +454,16 @@ void begin(bool isBluetooth) {
   configState = "defaults (missing/invalid NVS)";
   Preferences prefs;
   if (prefs.begin(kPrefsNamespace, true)) {
+    static uint8_t blob[sizeof(Store)];
     const size_t length = prefs.getBytesLength(kPrefsKey);
-    const char *error = nullptr;
-    if (length == sizeof(Store)) {
-      Store stored;
-      if (prefs.getBytes(kPrefsKey, &stored, sizeof(stored)) == sizeof(stored) &&
-          validate(stored, requestedRate.load(), error)) {
-        store = stored;
-        configState = "NVS";
-      }
-    } else if (length == sizeof(LegacyConfigV1)) {
-      LegacyConfigV1 legacy;
-      if (prefs.getBytes(kPrefsKey, &legacy, sizeof(legacy)) == sizeof(legacy) && legacy.schema == 1) {
-        const Store migrated = migrate(legacy);
-        if (validate(migrated, requestedRate.load(), error)) {
-          store = migrated;
-          configState = "migrated schema 1 -> 'original' preset (dsp save to keep)";
+    if (length > 0 && length <= sizeof(blob) && prefs.getBytes(kPrefsKey, blob, length) == length) {
+      switch (loadStore(blob, length, requestedRate.load(), store)) {
+        case LoadResult::Loaded: configState = "NVS"; break;
+        case LoadResult::Migrated:
+          configState = "migrated older schema (dsp save to keep)";
           unsaved = true;
-        }
+          break;
+        case LoadResult::Invalid: break;
       }
     }
     prefs.end();
@@ -493,6 +485,8 @@ void process(const int16_t *input, int16_t *output, size_t frames) {
   engine.process(input, output, frames, validFormat.load() ? requestedRate.load() : 0);
   const uint32_t duration = micros()-start;
   if (duration > maxBlockUs.load()) maxBlockUs.store(duration);
+  busyUs.fetch_add(duration);
+  busyFrames.fetch_add(frames);
 }
 void stop() {
   stopped = true;
@@ -579,6 +573,7 @@ void command(char *line) {
   if (!eq(0, "dsp")) { Serial.println("[dsp] expected 'dsp'; use dsp help"); return; }
   if (n == 1 || (n == 2 && eq(1, "help"))) { help(); return; }
   if (n == 2 && eq(1, "status")) { status(); return; }
+  if (n == 2 && eq(1, "load")) { loadReport(); return; }
   if (n == 2 && eq(1, "dac")) { dacStatus(); return; }
   if (n == 2 && eq(1, "scan")) { i2cScan(); return; }
   if (n == 4 && eq(1, "pot") && eq(2, "log") && (eq(3, "on") || eq(3, "off"))) {
@@ -647,6 +642,26 @@ void command(char *line) {
       nextLevel = -30;
       okay = number(tokens[2], nextTone) && nextTone > 0 && (n == 3 || number(tokens[3], nextLevel));
     }
+  } else if (eq(1, "loud") && n >= 3) {
+    Loudness &l = c.loudness;
+    if (n == 3 && (eq(2, "on") || eq(2, "off"))) { l.enabled = eq(2, "on"); okay = true; }
+    else if (n == 4 && eq(2, "ref")) okay = number(tokens[3], l.referenceDb);
+    else if (n == 4 && eq(2, "slope")) okay = number(tokens[3], l.slope);
+    else if ((n == 4 || n == 5) && eq(2, "bass"))
+      okay = number(tokens[3], l.bassDb) && (n == 4 || number(tokens[4], l.bassHz));
+    else if ((n == 4 || n == 5) && eq(2, "treble"))
+      okay = number(tokens[3], l.trebleDb) && (n == 4 || number(tokens[4], l.trebleHz));
+  } else if (eq(1, "vbass") && n >= 3) {
+    VirtualBass &b = c.bass;
+    if (n == 3 && (eq(2, "on") || eq(2, "off"))) { b.enabled = eq(2, "on"); okay = true; }
+    else if (n == 4 && eq(2, "freq")) okay = number(tokens[3], b.cutoffHz);
+    else if (n == 4 && eq(2, "level")) okay = number(tokens[3], b.levelDb);
+    else if (n == 4 && eq(2, "blend")) okay = number(tokens[3], b.blend);
+  } else if (eq(1, "limit") && n >= 3) {
+    Limiter &m = c.limiter;
+    if (n == 3 && (eq(2, "on") || eq(2, "off"))) { m.enabled = eq(2, "on"); okay = true; }
+    else if (n == 4 && eq(2, "threshold")) okay = number(tokens[3], m.thresholdDb);
+    else if (n == 4 && eq(2, "release")) okay = number(tokens[3], m.releaseMs);
   } else if (eq(1, "high") || eq(1, "low")) {
     auto &o = c.output[eq(1, "high") ? 0 : 1];
     if (n == 4 && eq(2, "gain")) okay = number(tokens[3], o.gainDb);
