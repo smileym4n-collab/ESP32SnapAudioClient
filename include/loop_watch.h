@@ -16,6 +16,12 @@ uint32_t stalledMs();
 // Output-chain timers (microseconds, accumulated from the audio task).
 enum Timer : unsigned { kAudioWrite, kOutputWrite, kI2sWrite, kTimers };
 void addTime(Timer timer, uint32_t us);
+// Longest gap between I2S writes (time the DMA buffers must cover alone).
+void noteI2sGap(uint32_t us);
+// Set once at I2S start: how long the DMA buffers hold, for the report.
+void setDmaHoldUs(uint32_t us);
+// Extra lines for 'dsp load' (Snapclient queue state), registered by the mode.
+void setReportHook(void (*hook)());
 // Prints the share of core 1 each task used in the last 2 s window and the
 // output-chain timers as a share of real time since the previous report.
 void report();

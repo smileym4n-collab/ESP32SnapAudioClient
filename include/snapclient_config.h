@@ -138,23 +138,23 @@ static constexpr uint32_t AUDIO_UNMUTE_RAMP_MS = 35;
 static constexpr uint32_t AUDIO_MODE_CHANGE_MUTE_RAMP_MS = 35;
 
 // ---------- Buffering / stability ----------
-// Compressed Snapcast queue in PSRAM. Snapserver streams about `buffer_ms`
-// ahead: ~30 KB of Opus (~24 KB/s) but ~110 KB of FLAC (~110 KB/s), which
-// overflowed the earlier 128 KB queue. 512 KB holds several seconds of FLAC.
-// The percentages below are of this size; they keep the byte thresholds the
-// 128 KB queue used (26 KB start, ~5 KB low water, ~21 KB resume), so Opus
-// behaves as before.
+// Compressed Snapcast queue in PSRAM. 512 KB holds several seconds of FLAC
+// (~110 KB/s) or far more Opus (~24 KB/s).
 static constexpr uint32_t SNAP_OUTPUT_QUEUE_BYTES = 524288;
-// Start once a useful compressed-audio cushion has accumulated (26 KB).
-static constexpr uint8_t SNAP_OUTPUT_ACTIVATION_PERCENT = 5;
-// In steady state the queue only holds about `buffer_ms` worth of audio (the
-// server streams ~real-time), so rebuffer must only fire on a genuine
-// near-empty - not on the normal operating fill. Trip it low and resume just
-// above the Opus steady-state level so a refill is a short blip, not the
-// multi-second silence a high resume target would force.
-static constexpr uint8_t SNAP_OUTPUT_REBUFFER_START_PERCENT = 1;
-// Resume output once the queue has climbed back (~21 KB).
-static constexpr uint8_t SNAP_OUTPUT_REBUFFER_RESUME_PERCENT = 4;
+// Start and refill thresholds are amounts of queued audio, measured by chunk
+// count times the chunk length (estimated from the arrival rate). Byte
+// thresholds tuned for Opus gave FLAC only a 0.24 s cushion, and FLAC's byte
+// rate falls to almost nothing in quiet passages, so bytes cannot measure time.
+// Start output once this much audio is queued. This is the cushion against
+// upstream stalls (Spotify/librespot/Snapserver/Wi-Fi): with 1.1 s, a ~0.5 s
+// late delivery still triggered a refill. It adds start-up latency only; the
+// pot and DSP act after the queue.
+static constexpr uint32_t SNAP_OUTPUT_ACTIVATION_MS = 2000;
+// In steady state the queue holds about the start cushion (the server streams
+// ~real-time), so refill must only fire on a genuine near-empty. Trip it low
+// and resume just above steady state, so a refill is a short blip.
+static constexpr uint32_t SNAP_OUTPUT_REBUFFER_START_MS = 250;
+static constexpr uint32_t SNAP_OUTPUT_REBUFFER_RESUME_MS = 1500;
 // Prefer a short refill pause over playing through an underrun as distortion.
 static constexpr bool SNAPCLIENT_REBUFFER_ENABLED = true;
 // Snapclient volume factor after the decoder. Was 0.85 (-1.4 dB) to keep hot

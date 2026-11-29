@@ -39,4 +39,5 @@ class AudioOutputController {
   uint16_t gainTargetQ15_ = 32767;
   uint32_t gainRampStartMs_ = 0;
   uint32_t gainRampDurationMs_ = 0;
+  uint32_t dmaBytes_ = 0;  // total I2S DMA buffer bytes, for the underrun report
 };

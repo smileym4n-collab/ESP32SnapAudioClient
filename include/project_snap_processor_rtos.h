@@ -1,6 +1,7 @@
 #pragma once
 
 #include "loop_watch.h"
+#include "snapclient_config.h"
 #include <atomic>
 #include <vector>
 
@@ -31,12 +32,19 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
       rebuffering_ = false;
     }
   }
-  void setRebufferThresholds(uint8_t startPercent, uint8_t resumePercent) {
-    rebufferStartPercent_ = constrain(startPercent, 1, 99);
-    rebufferResumePercent_ = constrain(resumePercent, 1, 99);
-    if (rebufferResumePercent_ < rebufferStartPercent_) {
-      rebufferResumePercent_ = rebufferStartPercent_;
-    }
+  void setRebufferThresholds(uint32_t startMs, uint32_t resumeMs) {
+    rebufferStartMs_ = startMs;
+    rebufferResumeMs_ = resumeMs > startMs ? resumeMs : startMs;
+  }
+  void setActivationMs(uint32_t ms) { activationMs_ = ms; }
+
+  // Audio queued, in ms. Snapcast sends fixed-length chunks (20 ms Opus,
+  // 1152-sample frames for FLAC at the default settings), so the chunk count
+  // measures time for any codec and any music; bytes do not, because FLAC's
+  // rate drops to almost nothing in quiet passages.
+  uint32_t queuedMs() const {
+    return static_cast<uint32_t>(queuedChunks_.load(std::memory_order_relaxed) *
+                                 chunkMs_.load(std::memory_order_relaxed));
   }
 
   ~ProjectSnapProcessorRTOS() {
@@ -47,15 +55,16 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
 
   bool begin() override {
     instance() = this;
+    resetQueueClock();
     const bool started = snap_arduino::SnapProcessorRTOS::begin();
 
     if (started) {
       // Reserve the consume-side scratch buffer up front so the first large
       // chunk does not trigger a malloc inside the audio copy task.
       chunkBuffer_.reserve(kChunkBufferReserveBytes);
-      Serial.printf("[snapclient-buf] byte_queue=%lu activation=%d slots=%d\n",
+      Serial.printf("[snapclient-buf] byte_queue=%lu start=%lu ms slots=%d\n",
                     static_cast<unsigned long>(buffer.size()),
-                    bufferTaskActivationLimit(),
+                    static_cast<unsigned long>(activationMs_),
                     RTOS_MAX_QUEUE_ENTRY_COUNT);
       lastLogMs_ = millis();
       peakFillBytes_ = 0;
@@ -79,6 +88,7 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
       }
     }
     snap_arduino::SnapProcessorRTOS::end();
+    resetQueueClock();
   }
 
   void logRuntime() {
@@ -184,11 +194,12 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
     }
 
     ++enqueuedChunkCount_;
+    noteChunkArrival();
     queuedBytesTotal_ += static_cast<uint32_t>(sizeWritten);
     lastEnqueueActivityMs_ = millis();
     lastActivityMs_ = millis();
 
-    if (!task_started && buffer.available() > bufferTaskActivationLimit()) {
+    if (!task_started && (queuedMs() >= activationMs_ || nearlyFull())) {
       Serial.printf("[snapclient-buf] output-task-start fill=%d/%lu\n",
                     buffer.available(),
                     static_cast<unsigned long>(buffer.size()));
@@ -220,14 +231,47 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
   uint32_t outputShortWriteCount_ = 0;
   uint32_t readShortCount_ = 0;
   uint32_t syncWaitCount_ = 0;
+  uint32_t queueEmptyCount_ = 0;
+  bool queueWasEmpty_ = false;
   uint32_t notStartedDropCount_ = 0;
   uint32_t chunkTooLargeCount_ = 0;
   uint32_t lastSyncWaitLogMs_ = 0;
   bool periodicStatsEnabled_ = true;
   bool rebufferEnabled_ = true;
   volatile bool rebuffering_ = false;
-  uint8_t rebufferStartPercent_ = 55;
-  uint8_t rebufferResumePercent_ = 75;
+  std::atomic<uint32_t> queuedChunks_{0};
+  std::atomic<float> chunkMs_{20.0f};
+  uint32_t lastArrivalMs_ = 0;
+
+  void resetQueueClock() {
+    queuedChunks_.store(0, std::memory_order_relaxed);
+    lastArrivalMs_ = 0;
+  }
+  // Chunk length from the arrival rate: Snapserver sends in real time, so the
+  // mean gap between chunks is their duration. Gaps over 1 s (a paused or idle
+  // stream) are ignored; a stall followed by a catch-up burst averages out.
+  void noteChunkArrival() {
+    queuedChunks_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t now = millis();
+    if (lastArrivalMs_ != 0) {
+      const uint32_t gap = now - lastArrivalMs_;
+      if (gap <= 1000) {
+        const float previous = chunkMs_.load(std::memory_order_relaxed);
+        float next = previous + (static_cast<float>(gap) - previous) / 128.0f;
+        if (next < 5.0f) next = 5.0f;
+        if (next > 200.0f) next = 200.0f;
+        chunkMs_.store(next, std::memory_order_relaxed);
+      }
+    }
+    lastArrivalMs_ = now;
+  }
+  bool nearlyFull() {
+    return static_cast<uint32_t>(buffer.available()) > static_cast<uint32_t>(buffer.size()) * 3 / 4;
+  }
+
+  uint32_t rebufferStartMs_ = 220;
+  uint32_t rebufferResumeMs_ = 870;
+  uint32_t activationMs_ = 1100;
 
   static void taskCopy() {
     ProjectSnapProcessorRTOS *self = instance();
@@ -259,16 +303,15 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
   void copyTaskStep() {
     const uint32_t fillBytes = static_cast<uint32_t>(buffer.available());
     const uint32_t queueSize = static_cast<uint32_t>(buffer.size());
-    const uint32_t resumeLimit =
-        (queueSize * static_cast<uint32_t>(rebufferResumePercent_)) / 100U;
-    const uint32_t lowWaterLimit =
-        (queueSize * static_cast<uint32_t>(rebufferStartPercent_)) / 100U;
+    (void)queueSize;
+    const uint32_t queuedMsNow = queuedMs();
 
     if (rebufferEnabled_ && !rebuffering_ && fillBytes > 0 &&
-        fillBytes < lowWaterLimit) {
+        queuedMsNow < rebufferStartMs_) {
       rebuffering_ = true;
-      if (periodicStatsEnabled_) {
-        Serial.printf("[snapclient-buf] rebuffer-start fill=%lu/%lu\n",
+      {  // always logged: a refill pause is audible
+        Serial.printf("[snapclient-buf] rebuffer-start queued=%lu ms fill=%lu/%lu\n",
+                      static_cast<unsigned long>(queuedMsNow),
                       static_cast<unsigned long>(fillBytes),
                       static_cast<unsigned long>(buffer.size()));
         maybeLogRuntime("rebuffer-start", true);
@@ -276,14 +319,15 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
     }
 
     if (rebufferEnabled_ && rebuffering_) {
-      if (fillBytes < resumeLimit) {
+      if (queuedMsNow < rebufferResumeMs_ && !nearlyFull()) {
         delay(1);
         return;
       }
 
       rebuffering_ = false;
-      if (periodicStatsEnabled_) {
-        Serial.printf("[snapclient-buf] rebuffer-end fill=%lu/%lu\n",
+      {  // always logged: a refill pause is audible
+        Serial.printf("[snapclient-buf] rebuffer-end queued=%lu ms fill=%lu/%lu\n",
+                      static_cast<unsigned long>(queuedMsNow),
                       static_cast<unsigned long>(fillBytes),
                       static_cast<unsigned long>(buffer.size()));
         maybeLogRuntime("rebuffer-end", true);
@@ -293,6 +337,9 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
     size_t chunkSize = 0;
     bool copiedChunk = false;
     if (size_queue.dequeue(chunkSize)) {
+      if (queuedChunks_.load(std::memory_order_relaxed) > 0) {
+        queuedChunks_.fetch_sub(1, std::memory_order_relaxed);
+      }
       if (chunkBuffer_.size() < chunkSize) {
         chunkBuffer_.resize(chunkSize);
       }
@@ -338,6 +385,16 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
       copiedChunk = bytesWritten > 0;
     }
 
+    if (copiedChunk) {
+      queueWasEmpty_ = false;
+    } else if (!queueWasEmpty_ && size_queue.empty() && !rebuffering_ && playedChunkCount_ > 0) {
+      // Playing, but no audio has arrived yet: the network is late and the
+      // DAC will run dry if this lasts longer than the I2S DMA buffers.
+      queueWasEmpty_ = true;
+      ++queueEmptyCount_;
+      Serial.printf("[snapclient-buf] queue empty while playing (network late), count=%lu\n",
+                    static_cast<unsigned long>(queueEmptyCount_));
+    }
     if (!copiedChunk) {
       delay(1);
     } else if (loop_watch::stalledMs() > 20) {
@@ -365,7 +422,7 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
     }
 
     Serial.printf(
-        "[snapclient-buf] fill=%lu/%lu peak=%lu enq=%lu deq=%lu queued=%lu played=%lu qfull=%lu ovf=%lu outshort=%lu readshort=%lu syncwait=%lu drop=%lu toolarge=%lu reason=%s\n",
+        "[snapclient-buf] fill=%lu/%lu peak=%lu enq=%lu deq=%lu queued=%lu played=%lu qfull=%lu ovf=%lu outshort=%lu readshort=%lu syncwait=%lu drop=%lu toolarge=%lu reason=%s queued=%lu ms chunk=%.1f ms\n",
         static_cast<unsigned long>(fillBytes),
         static_cast<unsigned long>(buffer.size()),
         static_cast<unsigned long>(peakFillBytes_),
@@ -380,7 +437,9 @@ class ProjectSnapProcessorRTOS : public snap_arduino::SnapProcessorRTOS {
         static_cast<unsigned long>(syncWaitCount_),
         static_cast<unsigned long>(notStartedDropCount_),
         static_cast<unsigned long>(chunkTooLargeCount_),
-        reason != nullptr ? reason : "-");
+        reason != nullptr ? reason : "-",
+        static_cast<unsigned long>(queuedMs()),
+        static_cast<double>(chunkMs_.load(std::memory_order_relaxed)));
     lastLogMs_ = nowMs;
   }
 

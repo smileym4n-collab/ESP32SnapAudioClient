@@ -17,6 +17,14 @@ const char *reportedStage = nullptr;
 uint32_t reportedSinceMs = 0, lastReportMs = 0;
 esp_timer_handle_t checkTimer = nullptr, sampleTimer = nullptr;
 std::atomic<uint32_t> timers[kTimers];
+std::atomic<uint32_t> timerMax[kTimers];
+std::atomic<uint32_t> i2sGapMax{0}, dmaHoldUs{0}, underruns{0};
+void (*reportHook)() = nullptr;
+void raiseMax(std::atomic<uint32_t> &slot, uint32_t value) {
+  uint32_t previous = slot.load(std::memory_order_relaxed);
+  while (value > previous &&
+         !slot.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {}
+}
 uint32_t timersSinceMs = 0;
 
 // Core-1 profiler: a 1 kHz esp_timer (core 0) records which task core 1 is
@@ -96,7 +104,17 @@ void stage(const char *name) {
 
 uint32_t stalledMs() { return millis() - stageSinceMs; }
 
-void addTime(Timer timer, uint32_t us) { timers[timer].fetch_add(us, std::memory_order_relaxed); }
+void addTime(Timer timer, uint32_t us) {
+  timers[timer].fetch_add(us, std::memory_order_relaxed);
+  raiseMax(timerMax[timer], us);
+}
+void noteI2sGap(uint32_t us) {
+  raiseMax(i2sGapMax, us);
+  const uint32_t hold = dmaHoldUs.load(std::memory_order_relaxed);
+  if (hold && us > hold) underruns.fetch_add(1, std::memory_order_relaxed);
+}
+void setReportHook(void (*hook)()) { reportHook = hook; }
+void setDmaHoldUs(uint32_t us) { dmaHoldUs.store(us, std::memory_order_relaxed); }
 
 void report() {
   char shares[160];
@@ -104,8 +122,19 @@ void report() {
   Serial.printf("[loop] core 1 over the last 2 s:%s\n", shares);
   const uint32_t now = millis(), elapsedUs = (now - timersSinceMs) * 1000;
   timersSinceMs = now;
-  uint32_t t[kTimers];
-  for (unsigned i = 0; i < kTimers; ++i) t[i] = timers[i].exchange(0, std::memory_order_relaxed);
+  uint32_t t[kTimers], longest[kTimers];
+  for (unsigned i = 0; i < kTimers; ++i) {
+    t[i] = timers[i].exchange(0, std::memory_order_relaxed);
+    longest[i] = timerMax[i].exchange(0, std::memory_order_relaxed);
+  }
+  const uint32_t gap = i2sGapMax.exchange(0, std::memory_order_relaxed), hold = dmaHoldUs.load();
+  const uint32_t dry = underruns.exchange(0, std::memory_order_relaxed);
+  if (gap) {
+    Serial.printf("[loop] longest gap between I2S writes %.1f ms (DMA buffers hold %.1f ms); "
+                  "%lu underruns; longest audioWrite %.1f ms\n", gap / 1000.0f, hold / 1000.0f,
+                  static_cast<unsigned long>(dry), longest[kAudioWrite] / 1000.0f);
+  }
+  if (reportHook) reportHook();
   if (!elapsedUs || !t[kAudioWrite]) return;
   // audioWrite = decode + volume + resampler + output; output = probe + DSP +
   // gain + I2S; I2S includes time blocked waiting for free DMA buffers.

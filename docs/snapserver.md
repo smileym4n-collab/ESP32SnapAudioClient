@@ -115,7 +115,7 @@ sudo systemctl restart snapserver
 - Opus decode is the heaviest job on the ESP32 (about two thirds of core 1); FLAC is much lighter
 - Wi-Fi quality matters more with FLAC; switch back to Opus if you hear dropouts at weak signal
 - both codecs expect a `44100:16:2` FIFO input profile
-- the ESP32's compressed queue is 512 KB in PSRAM, several seconds of FLAC
+- the ESP32's compressed queue is 512 KB in PSRAM; output starts once 2 s of audio is queued and refills below 0.25 s (measured in chunks, so it is the same for FLAC and Opus). `dsp load` shows the queue depth, I2S underruns and refills
 
 ## Bring-up recommendations
 

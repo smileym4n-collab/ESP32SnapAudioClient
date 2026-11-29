@@ -90,6 +90,8 @@ bool AudioOutputController::begin(uint32_t sampleRate,
                 dmaBufferCount,
                 dmaBufferSize,
                 app_config::I2S_USE_AUDIO_PLL ? "on" : "off");
+  dmaBytes_ = static_cast<uint32_t>(dmaBufferCount) * dmaBufferSize;
+  loop_watch::setDmaHoldUs(static_cast<uint32_t>(uint64_t(dmaBytes_) * 1000000ULL / (sampleRate * 4ULL)));
 
   dsp_control::format(sampleRate, config_.channels, config_.bits_per_sample);
   const bool started = i2sOut_.begin(config_);
@@ -121,6 +123,7 @@ void AudioOutputController::updateAudioFormat(uint32_t sampleRate,
   // Unsupported formats must never pass unfiltered PCM to a tweeter.
   if (channels != 2 || bitsPerSample != 16 || sampleRate < 32000 || sampleRate > 96000) return;
   config_.sample_rate = sampleRate;
+  if (dmaBytes_) loop_watch::setDmaHoldUs(static_cast<uint32_t>(uint64_t(dmaBytes_) * 1000000ULL / (sampleRate * 4ULL)));
   config_.channels = channels;
   config_.bits_per_sample = bitsPerSample;
   AudioInfo info(sampleRate, channels, bitsPerSample);
@@ -167,11 +170,14 @@ size_t AudioOutputController::writeRaw(const uint8_t *data, size_t length) {
 
   const uint16_t gainQ15 = currentGainQ15();
   const uint32_t i2sStartUs = micros();
+  static uint32_t lastI2sEndUs = 0;
+  if (lastI2sEndUs) loop_watch::noteI2sGap(i2sStartUs - lastI2sEndUs);
   const size_t written =
       (config_.bits_per_sample == 16 && gainQ15 < kFullScaleGainQ15)
           ? writeGainAdjusted(data, length, gainQ15)
           : i2sOut_.write(data, length);
-  loop_watch::addTime(loop_watch::kI2sWrite, micros() - i2sStartUs);
+  lastI2sEndUs = micros();
+  loop_watch::addTime(loop_watch::kI2sWrite, lastI2sEndUs - i2sStartUs);
 
   if (app_config::AUDIO_DEBUG_STATS_ENABLED) {
     windowBytes += static_cast<uint32_t>(written);

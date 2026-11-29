@@ -6,6 +6,10 @@
 
 #include "loop_watch.h"
 
+namespace {
+ProjectSnapProcessorRTOS *gSnapProcessorForReport = nullptr;
+}  // namespace
+
 #include "bluetooth_name_store.h"
 #include "board_config.h"
 #include "channel_mode_store.h"
@@ -111,7 +115,7 @@ SnapclientMode::SnapclientMode()
       snapProcessor_(new ProjectSnapProcessorRTOS(
           snapOutput_,
           app_config::SNAP_OUTPUT_QUEUE_BYTES,
-          app_config::SNAP_OUTPUT_ACTIVATION_PERCENT)),
+          5)),  // library start percentage; unused, start is SNAP_OUTPUT_ACTIVATION_MS
       snapClient_(wifiClient_, pcmProbe_, codec_),
       dynamicTimeSync_(app_config::SNAPCLIENT_PROCESSING_LAG_MS,
                        app_config::SNAPCLIENT_SYNC_INTERVAL,
@@ -121,12 +125,17 @@ SnapclientMode::SnapclientMode()
   pcmProbe_.setPcmGain(app_config::SNAPCLIENT_FINAL_PCM_GAIN);
   pcmProbe_.setChannelController(&audioOutput_);
   pcmProbe_.setPeriodicStatsEnabled(app_config::SNAPCLIENT_PERIODIC_STATS_ENABLED);
+  gSnapProcessorForReport = &*snapProcessor_;
+  loop_watch::setReportHook([] {
+    if (gSnapProcessorForReport != nullptr) gSnapProcessorForReport->logRuntime("dsp-load", true);
+  });
   snapProcessor_->setPeriodicStatsEnabled(
       app_config::SNAPCLIENT_PERIODIC_STATS_ENABLED);
   snapProcessor_->setRebufferEnabled(app_config::SNAPCLIENT_REBUFFER_ENABLED);
+  snapProcessor_->setActivationMs(app_config::SNAP_OUTPUT_ACTIVATION_MS);
   snapProcessor_->setRebufferThresholds(
-      app_config::SNAP_OUTPUT_REBUFFER_START_PERCENT,
-      app_config::SNAP_OUTPUT_REBUFFER_RESUME_PERCENT);
+      app_config::SNAP_OUTPUT_REBUFFER_START_MS,
+      app_config::SNAP_OUTPUT_REBUFFER_RESUME_MS);
 }
 SnapclientMode::~SnapclientMode() = default;
 
@@ -212,11 +221,11 @@ bool SnapclientMode::startSnapclientServices() {
   Serial.printf("[snapclient] queue=%lu bytes, free_psram=%lu\n",
                 static_cast<unsigned long>(app_config::SNAP_OUTPUT_QUEUE_BYTES),
                 static_cast<unsigned long>(ESP.getFreePsram()));
-  Serial.printf("[snapclient] queue activation=%u%%\n",
-                app_config::SNAP_OUTPUT_ACTIVATION_PERCENT);
-  Serial.printf("[snapclient] rebuffer=%u%% -> %u%%\n",
-                app_config::SNAP_OUTPUT_REBUFFER_START_PERCENT,
-                app_config::SNAP_OUTPUT_REBUFFER_RESUME_PERCENT);
+  Serial.printf("[snapclient] start after %lu ms queued; refill below %lu ms until %lu ms "
+                "(measured in chunks, any codec)\n",
+                static_cast<unsigned long>(app_config::SNAP_OUTPUT_ACTIVATION_MS),
+                static_cast<unsigned long>(app_config::SNAP_OUTPUT_REBUFFER_START_MS),
+                static_cast<unsigned long>(app_config::SNAP_OUTPUT_REBUFFER_RESUME_MS));
   Serial.printf("[snapclient] queue entry slots=%d\n",
                 RTOS_MAX_QUEUE_ENTRY_COUNT);
   Serial.printf("[snapclient] output task priority=%d\n",
