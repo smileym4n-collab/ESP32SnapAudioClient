@@ -52,7 +52,7 @@ fixed 512-byte buffer, eliminating allocation there.
 | `include/audio_output_controller.h`, `src/audio_output_controller.cpp` | Shared DSP-before-I2S boundary, source-rate notification and restart mute hook; atomic live channel-mode access |
 | `include/audio_probe_stream.h` | Keep existing Snapcast source selection upstream; fixed routing blocks, DSP output handoff and final trim/OTA tone gate |
 | `include/board_config.h` | Confirmed PCM5122 pins/address, disabled INA236 and remaining ADC placeholder |
-| `include/mode_switch_controller.h`, `src/mode_switch_controller.cpp` | Extend the existing serial dispatcher with bounded DSP lines while retaining single-key mode commands |
+| `include/mode_switch_controller.h`, `src/mode_switch_controller.cpp` | Line-based serial dispatcher: `dsp ...` and `amp ...` lines, and the mode commands `b`, `s`, `t`, `?` acted on only as whole lines (a mistyped line is reported, never read as mode keys) |
 | `src/main.cpp` | Initialize DSP before source startup and service controls from the existing main loop |
 | `src/bluetooth_mode.cpp` | Move fallback-rate assignment before A2DP start so an early negotiated-rate callback survives |
 | `scripts/test_dsp.py`, `tests/dsp/core_test.cpp`, `tests/dsp/control_test.cpp` | Host DSP, routing and shell/persistence checks |

@@ -1,6 +1,8 @@
 #include "mode_switch_controller.h"
 
 #include <esp_system.h>
+#include <string.h>
+#include <strings.h>
 
 #include "amp_control.h"
 #include "board_config.h"
@@ -75,73 +77,62 @@ void ModeSwitchController::requestModeToggle() {
 }
 
 void ModeSwitchController::processSerialInput() {
+  // Every command is a whole line, acted on only at Enter. A typo such as
+  // "sp low ..." is reported as unknown instead of its letters being read as
+  // one-key mode switches ('s', 'b', 't'), which used to reboot the board.
   while (Serial.available() > 0) {
     const int value = Serial.read();
-    if (value < 0) {
-      return;
-    }
-
+    if (value < 0) return;
     const char c = static_cast<char>(value);
-    // Extend the existing serial dispatcher: legacy one-key controls are only
-    // interpreted outside a DSP line, so "dsp low..." cannot trigger a reboot.
-    if (dspLineActive_) {
-      if (c == '\r' || c == '\n') {
-        dspLine_[dspLineLength_] = 0;
-        if (dspLineOverflow_) Serial.println("[dsp] line too long; discarded");
-        else if (strncmp(dspLine_, "amp", 3) == 0) amp_control::command(dspLine_);
-        else dsp_control::command(dspLine_);
-        dspLineActive_ = false;
-        dspLineLength_ = 0;
-        dspLineOverflow_ = false;
-      } else if (c == '\b' || c == 127) {
-        if (dspLineLength_) --dspLineLength_;
-      } else if (dspLineLength_ < sizeof(dspLine_)-1) {
-        dspLine_[dspLineLength_++] = c;
-      } else dspLineOverflow_ = true;
+    if (c == '\r' || c == '\n') {
+      line_[lineLength_] = 0;
+      if (lineOverflow_) Serial.println("[serial] line too long; discarded");
+      else dispatchSerialLine(line_);
+      lineLength_ = 0;
+      lineOverflow_ = false;
+      // A mode change restarts the board; leave the rest of the input alone.
       continue;
     }
-    if (c == 'd' || c == 'a') {
-      dspLineActive_ = true;
-      dspLine_[0] = c;
-      dspLineLength_ = 1;
-      continue;
+    if (c == '\b' || c == 127) {
+      if (lineLength_) --lineLength_;
+    } else if (lineLength_ < sizeof(line_)-1) {
+      line_[lineLength_++] = c;
+    } else {
+      lineOverflow_ = true;
     }
-    switch (c) {
-      case 'b':
-      case 'B':
-        requestModeChange(app_config::OperatingMode::Bluetooth, "serial");
-        return;
-      case 's':
-      case 'S':
-        requestModeChange(app_config::OperatingMode::Snapclient, "serial");
-        return;
-      case 't':
-      case 'T':
-        requestModeToggle();
-        return;
-      case 'h':
-      case 'H':
-      case '?':
-        printSerialHelp();
-        break;
-      case '\r':
-      case '\n':
-      case ' ':
-      case '\t':
-        break;
-      default:
-        Serial.printf("[serial] unrecognized mode command '%c'\n",
-                      static_cast<char>(value));
-        printSerialHelp();
-        break;
-    }
+  }
+}
+
+void ModeSwitchController::dispatchSerialLine(char *line) {
+  while (*line == ' ' || *line == '\t') ++line;
+  size_t length = strlen(line);
+  while (length && (line[length-1] == ' ' || line[length-1] == '\t')) line[--length] = 0;
+  if (!length) return;
+
+  auto startsWith = [&](const char *name) {
+    const size_t n = strlen(name);
+    return strncasecmp(line, name, n) == 0 && (line[n] == 0 || line[n] == ' ' || line[n] == '\t');
+  };
+  auto is = [&](const char *name) { return strcasecmp(line, name) == 0; };
+
+  if (startsWith("dsp")) dsp_control::command(line);
+  else if (startsWith("amp")) amp_control::command(line);
+  else if (is("b") || is("bt") || is("bluetooth"))
+    requestModeChange(app_config::OperatingMode::Bluetooth, "serial");
+  else if (is("s") || is("snap") || is("snapclient"))
+    requestModeChange(app_config::OperatingMode::Snapclient, "serial");
+  else if (is("t") || is("toggle")) requestModeToggle();
+  else if (is("h") || is("?") || is("help")) printSerialHelp();
+  else {
+    Serial.printf("[serial] unknown command '%s' (nothing changed)\n", line);
+    printSerialHelp();
   }
 }
 
 void ModeSwitchController::printSerialHelp() const {
   Serial.println("[serial] DSP commands: dsp help (newline terminated)");
   Serial.println("[serial] amplifier commands: amp | amp clear | amp help (newline terminated)");
-  Serial.println("[serial] mode commands: 'b' -> Bluetooth, 's' -> Snapclient, 't' -> toggle, '?' -> help");
+  Serial.println("[serial] mode commands (then Enter): b -> Bluetooth, s -> Snapclient, t -> toggle, ? -> help");
 }
 
 void ModeSwitchController::requestModeChange(app_config::OperatingMode nextMode,

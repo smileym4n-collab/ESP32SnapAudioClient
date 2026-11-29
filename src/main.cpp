@@ -98,7 +98,7 @@ void setup() {
   Serial.printf("[button] pin=%d, press while running to toggle mode and reboot\n",
                 board_config::BOOT_MODE_BUTTON_PIN);
   Serial.println("[battery] INA236 not fitted on this board; PVDD sense on GPIO36");
-  Serial.println("[serial] commands: 'b' -> Bluetooth, 's' -> Snapclient, 't' -> toggle, 'amp' / 'dsp ...' lines");
+  Serial.println("[serial] commands are lines ending in Enter: b, s, t, ?, amp ..., dsp ...");
   gModeLed.setMode(selectedMode);
   gModeSwitch.begin(selectedMode);
   gModeSwitch.setRuntimeMode(gActiveMode);
