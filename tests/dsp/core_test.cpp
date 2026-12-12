@@ -406,7 +406,7 @@ int main() {
     for (unsigned ch = 0; ch < 2; ++ch) for (auto &q : v1.output[ch].peq) q = Peq{};
     v1.output[0].gainDb = -2; v1.output[1].inverted = 1;
     assert(loadStore(&v1, sizeof(v1), 44100, out) == LoadResult::Migrated);
-    assert(out.active == 0 && out.masterDb == -10 && out.presets[1].output[0].highpassHz == 2100);
+    assert(out.active == 1 && out.masterDb == -10 && out.presets[1].output[0].highpassHz == 2100);
     assert(out.presets[1].output[1].lowpassHz == 2100 && out.presets[1].output[0].gainDb == -2);
     assert(out.presets[1].output[1].inverted == 1 && out.presets[0].output[0].highpassHz == 3500);
     const Store before = out;

@@ -94,8 +94,9 @@ Config presetDefaults(unsigned preset);
 Store storeDefaults();
 
 // Restores a saved blob. Accepts the current schema and migrates schema 1
-// (232 bytes: one config, 6 PEQ) and schema 2 (612 bytes: presets without the
-// enhancement stages). Returns Invalid (and leaves out unchanged) otherwise.
+// (232 bytes: one config, 6 PEQ; becomes the active "original" preset) and
+// schema 2 (612 bytes: presets without the enhancement stages). Returns
+// Invalid (and leaves out unchanged) otherwise.
 enum class LoadResult { Invalid, Loaded, Migrated };
 LoadResult loadStore(const void *blob, size_t length, unsigned rate, Store &out);
 

@@ -73,7 +73,7 @@ int main() {
   // Corrupt or truncated NVS falls back to complete defaults.
   savedConfig[0]=99;store=Store{};begin(false);assert(sameStore(store,storeDefaults()));
   savedConfig.resize(3);store=Store{};begin(false);assert(sameStore(store,storeDefaults()));
-  // A schema-1 blob (232 bytes) migrates into the 'original' preset; rew keeps defaults.
+  // A schema-1 blob (232 bytes) migrates into the 'original' preset, which stays active; rew keeps defaults.
   struct V1Output { float gainDb, delayMs; uint8_t inverted, muted, reserved[2]; Peq peq[6]; };
   struct V1Config { uint32_t schema; float crossoverHz, masterDb; uint8_t highRight, reserved[3]; V1Output output[2]; };
   static_assert(sizeof(V1Config) == 232, "schema 1 layout");
@@ -85,7 +85,7 @@ int main() {
   legacy.output[1].peq[5].enabled=1;legacy.output[1].peq[5].frequency=300;
   savedConfig.assign((const uint8_t*)&legacy,(const uint8_t*)&legacy+sizeof(legacy));
   begin(false);
-  assert(unsaved && store.active==0 && store.masterDb==-10);
+  assert(unsaved && store.active==1 && store.masterDb==-10);
   assert(store.presets[1].output[0].highpassHz==2100 && store.presets[1].output[1].lowpassHz==2100);
   assert(store.presets[1].output[0].gainDb==-2 && store.presets[1].output[1].inverted==1);
   assert(store.presets[1].output[1].peq[5].enabled && !store.presets[1].output[1].peq[6].enabled);

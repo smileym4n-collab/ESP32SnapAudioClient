@@ -228,7 +228,8 @@ LoadResult loadStore(const void *blob, size_t length, unsigned rate, Store &out)
     }
     result = LoadResult::Migrated;
   } else if (length == sizeof(LegacyConfigV1)) {
-    // A schema-1 tuning becomes the "original" preset; "rew" gets defaults.
+    // A schema-1 tuning becomes the "original" preset and stays active, so a
+    // firmware update keeps the speaker sounding as it did; "rew" gets defaults.
     LegacyConfigV1 old;
     memcpy(&old, blob, sizeof(old));
     if (old.schema != 1) return LoadResult::Invalid;
@@ -245,6 +246,7 @@ LoadResult loadStore(const void *blob, size_t length, unsigned rate, Store &out)
       for (unsigned i = 0; i < 6; ++i) c.output[ch].peq[i] = old.output[ch].peq[i];
     }
     s.masterDb = old.masterDb;
+    s.active = 1;
     result = LoadResult::Migrated;
   }
   if (result == LoadResult::Invalid || !validate(s, rate, error)) return LoadResult::Invalid;

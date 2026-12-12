@@ -22,19 +22,32 @@ uint32_t faultCount = 0;
 // Bench test: enable the amplifier without the DAC/DSP being ready.
 bool testMode = false;
 
+// Boards without amplifier control (CoolCube LM1875) set these pins to -1: the
+// writes are skipped, so the same sequence just opens the DSP output gate once
+// valid I2S is running.
+constexpr bool kHasAmpControl = board_config::AMP_SDZ_PIN >= 0;
+
+void writePin(int pin, int level) {
+  if (pin >= 0) digitalWrite(pin, level);
+}
+const char *pinLevel(int pin, const char *high, const char *low) {
+  if (pin < 0) return "n/a";
+  return digitalRead(pin) == HIGH ? high : low;
+}
 void writeXsmt(bool released) {
-  digitalWrite(board_config::DAC_XSMT_PIN, released ? HIGH : LOW);
+  writePin(board_config::DAC_XSMT_PIN, released ? HIGH : LOW);
 }
 void writeSdz(bool enabled) {
-  digitalWrite(board_config::AMP_SDZ_PIN, enabled ? HIGH : LOW);
+  writePin(board_config::AMP_SDZ_PIN, enabled ? HIGH : LOW);
   if (enabled && !sdzHigh) sdzHighSinceMs = millis();
   sdzHigh = enabled;
 }
 void writeMute(bool muted) {
-  digitalWrite(board_config::AMP_MUTE_PIN, muted ? HIGH : LOW);
+  writePin(board_config::AMP_MUTE_PIN, muted ? HIGH : LOW);
 }
 bool faultPinLow() {
-  return digitalRead(board_config::AMP_FAULT_PIN) == LOW;
+  return board_config::AMP_FAULT_PIN >= 0 &&
+         digitalRead(board_config::AMP_FAULT_PIN) == LOW;
 }
 
 void setState(State next) {
@@ -84,12 +97,12 @@ void printStatus() {
       "XSMT(GPIO%d)=%s FAULTZ(GPIO%d)=%s dspReady=%s test=%s\n",
       board_config::BOARD_NAME, stateName(), faultLatched_ ? "LATCHED" : "none",
       static_cast<unsigned long>(faultCount),
-      board_config::AMP_SDZ_PIN, sdzHigh ? "enabled" : "shutdown",
-      board_config::AMP_MUTE_PIN,
-      digitalRead(board_config::AMP_MUTE_PIN) == HIGH ? "muted" : "play",
-      board_config::DAC_XSMT_PIN,
-      digitalRead(board_config::DAC_XSMT_PIN) == HIGH ? "released" : "muted",
-      board_config::AMP_FAULT_PIN, faultPinLow() ? "LOW(fault)" : "high(ok)",
+      board_config::AMP_SDZ_PIN,
+      board_config::AMP_SDZ_PIN < 0 ? "n/a" : sdzHigh ? "enabled" : "shutdown",
+      board_config::AMP_MUTE_PIN, pinLevel(board_config::AMP_MUTE_PIN, "muted", "play"),
+      board_config::DAC_XSMT_PIN, pinLevel(board_config::DAC_XSMT_PIN, "released", "muted"),
+      board_config::AMP_FAULT_PIN,
+      board_config::AMP_FAULT_PIN < 0 ? "n/a" : faultPinLow() ? "LOW(fault)" : "high(ok)",
       dsp_control::outputReady() ? "yes" : "no", testMode ? "ON" : "off");
   if (supply.available) {
     Serial.printf("[amp] PVDD=%.2f V%s\n", supply.voltage,
@@ -111,20 +124,27 @@ void earlyBegin() {
   // Set the output latch before enabling the driver so the pins never pulse
   // into an unsafe level. The board pull resistors already hold these states
   // while the GPIOs are still inputs.
-  digitalWrite(board_config::AMP_MUTE_PIN, HIGH);
-  digitalWrite(board_config::AMP_SDZ_PIN, LOW);
-  digitalWrite(board_config::DAC_XSMT_PIN, LOW);
-  pinMode(board_config::AMP_MUTE_PIN, OUTPUT);
-  pinMode(board_config::AMP_SDZ_PIN, OUTPUT);
-  pinMode(board_config::DAC_XSMT_PIN, OUTPUT);
+  for (const int pin : {board_config::AMP_MUTE_PIN, board_config::AMP_SDZ_PIN,
+                        board_config::DAC_XSMT_PIN}) {
+    if (pin < 0) continue;
+    digitalWrite(pin, pin == board_config::AMP_MUTE_PIN ? HIGH : LOW);
+    pinMode(pin, OUTPUT);
+  }
   forceSafePins();
-  pinMode(board_config::AMP_FAULT_PIN, INPUT);  // external 100k pull-up
+  if (board_config::AMP_FAULT_PIN >= 0) {
+    pinMode(board_config::AMP_FAULT_PIN, INPUT);  // external 100k pull-up
+  }
   current = State::Off;
   stateSinceMs = millis();
 }
 
 void begin() {
   dsp_control::setOutputGate(false);
+  if (!kHasAmpControl) {
+    Serial.printf("[amp] board=%s: no amplifier control; output opens once valid I2S is running\n",
+                  board_config::BOARD_NAME);
+    return;
+  }
   esp_register_shutdown_handler(shutdownHandler);
   Serial.printf(
       "[amp] TPA3126 SDZ=GPIO%d MUTE=GPIO%d FAULTZ=GPIO%d, PCM5122 XSMT=GPIO%d; "

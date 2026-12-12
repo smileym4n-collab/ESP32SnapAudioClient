@@ -1,6 +1,8 @@
 # ESP32 Audio Client
 
-> **`tpa3126` branch:** dedicated firmware for the TPA3126 + PCM5122 active-speaker PCB. It is not compatible with the earlier bench wiring (GPIO23 is now amplifier MUTE). Pin map below; bring-up procedure in [docs/tpa3126-board.md](docs/tpa3126-board.md).
+> **Two boards:** the default build (`pio run`) is for the TPA3126 + PCM5122 active-speaker PCB; `pio run -e coolcube-lm1875` builds the same firmware for the CoolCube LM1875 PCB (pin map under [CoolCube LM1875 PCB](#coolcube-lm1875-pcb)).
+>
+> **TPA3126 board:** dedicated firmware for the TPA3126 + PCM5122 active-speaker PCB. It is not compatible with the earlier bench wiring (GPIO23 is now amplifier MUTE). Pin map below; bring-up procedure in [docs/tpa3126-board.md](docs/tpa3126-board.md).
 
 
 > Unreleased working-tree addition: [EQ/DSP operator guide](docs/eq-dsp-operator-guide.md) and [Mission 730 active speaker DSP implementation notes](docs/speaker-dsp.md). Read the GPIO placeholders, changed physical HIGH/LOW outputs, command reference and scope procedure before using populated amplifiers. This bench implementation keeps `VERSION` at `2.4.0` pending hardware verification.
@@ -70,6 +72,26 @@ default HIGH = LEFT matches this. The DSP boots the `rew` preset (3500 Hz LR4,
 [EQ/DSP operator guide](docs/eq-dsp-operator-guide.md). The INA236 and low-battery LED are not fitted.
 If the front-panel LEDs are common-anode, set the `*_ACTIVE_HIGH` flags in
 `board_config.h` to `false`.
+
+### CoolCube LM1875 PCB
+
+Build with `pio run -e coolcube-lm1875` (adds `-DBOARD_COOLCUBE_LM1875`). The pins
+are the ones the original `main` firmware used on this board:
+
+| Function | GPIO | Notes |
+| --- | --- | --- |
+| PCM5122 BCK / LRCK / DIN | `GPIO26` / `GPIO25` / `GPIO13` | No MCLK |
+| PCM5122 SDA / SCL | `GPIO21` / `GPIO22` | Address `0x4C` |
+| Volume pot wiper | `GPIO35` | Provisional endpoints 0..4095, -60 dB to 0 dB |
+| Mode button | `GPIO23` | To GND, internal pull-up |
+| Wi-Fi / Bluetooth / low-battery LEDs | `GPIO32` / `GPIO33` / `GPIO14` | Common-anode, active low |
+
+The LM1875s have no shutdown, mute or fault lines and there is no XSMT or supply
+sense, so `amp` reports those as `n/a`. A DSP tuning saved by the older firmware
+(one crossover and 6 PEQ bands per output) is converted on first boot into the
+`original` preset, which stays active; `rew` holds the TPA3126 defaults. The fitted
+module is an ESP32-D0WD-V3 (revision v3.1), so this env drops the PSRAM cache
+workaround, as on the TPA3126 board.
 
 ## Quick start
 

@@ -2,6 +2,82 @@
 
 #include <Arduino.h>
 
+// Two boards build from this source; pick one with a PlatformIO environment:
+//   esp32-wrover-ie-n16r8  TPA3126 + PCM5122 active-speaker PCB (default)
+//   coolcube-lm1875        CoolCube LM1875 PCB (-DBOARD_COOLCUBE_LM1875)
+#if defined(BOARD_COOLCUBE_LM1875)
+
+// CoolCube LM1875 PCB (KiCad project CoolCubeLM1875): ESP32-WROVER-IE-N16R8,
+// PCM5122, two LM1875 amplifiers. Pins are the ones the firmware on `main`
+// used on this board. There is no amplifier control, XSMT line or supply sense.
+namespace board_config {
+
+static constexpr char BOARD_NAME[] = "CoolCube LM1875";
+static constexpr char BOARD_ID[] = "coolcube-lm1875";
+
+// ---------- I2S to PCM5122 ----------
+static constexpr int I2S_BCLK_PIN = 26;
+static constexpr int I2S_LRCLK_PIN = 25;
+static constexpr int I2S_DOUT_PIN = 13;
+// No MCLK line: the PCM5122 PLL is referenced to BCK.
+
+// ---------- PCM5122 control ----------
+static constexpr int PCM5122_I2C_SDA_PIN = 21;
+static constexpr int PCM5122_I2C_SCL_PIN = 22;
+static constexpr uint8_t PCM5122_I2C_ADDRESS = 0x4C;  // ADR1=LOW, ADR2=LOW
+// XSMT is not wired to a GPIO on this board.
+static constexpr int DAC_XSMT_PIN = -1;
+// Board routing: PCM5122 OUTL/OUTR feed the two LM1875s. The DSP default
+// (HIGH = left) applies; change it with `dsp map` if the wiring differs.
+
+// ---------- Amplifier control: none (LM1875s are always on) ----------
+static constexpr int AMP_SDZ_PIN = -1;
+static constexpr int AMP_MUTE_PIN = -1;
+static constexpr int AMP_FAULT_PIN = -1;
+static constexpr uint32_t AMP_SDZ_TO_UNMUTE_MS = 0;
+static constexpr uint32_t AMP_XSMT_TO_SDZ_MS = 0;
+static constexpr uint32_t AMP_FAULT_SETTLE_MS = 0;
+static constexpr uint32_t AMP_FAULT_DEBOUNCE_MS = 0;
+static constexpr uint32_t DAC_XSMT_SHUTDOWN_US = 0;
+
+// ---------- Supply sense: none ----------
+static constexpr int SUPPLY_SENSE_ADC_PIN = -1;
+static constexpr float SUPPLY_SENSE_DIVIDER = 1.0f;
+static constexpr float SUPPLY_MIN_VOLTS = 0.0f;
+static constexpr float SUPPLY_MAX_VOLTS = 0.0f;
+
+// ---------- Volume potentiometer ----------
+static constexpr int VOLUME_ADC_PIN = 35;  // IO35, pot wiper (ADC1 input)
+// Provisional raw 12-bit endpoints; calibrate from the [dsp-pot] serial log.
+static constexpr int VOLUME_ADC_MIN = 0;
+static constexpr int VOLUME_ADC_MAX = 4095;
+static constexpr float VOLUME_MIN_DB = -60.0f;
+
+// ---------- Mode button (momentary switch to GND) ----------
+static constexpr int BOOT_MODE_BUTTON_PIN = 23;
+static constexpr bool BOOT_MODE_BUTTON_USE_PULLUP = true;
+static constexpr int BOOT_MODE_BUTTON_ACTIVE_LEVEL = LOW;
+
+// ---------- Status LEDs: common-anode RGB, the GPIO sinks current ----------
+static constexpr int WIFI_STATUS_LED_PIN = 32;
+static constexpr bool WIFI_STATUS_LED_ACTIVE_HIGH = false;
+static constexpr int BT_STATUS_LED_PIN = 33;
+static constexpr bool BT_STATUS_LED_ACTIVE_HIGH = false;
+static constexpr int LOW_BATTERY_LED_PIN = 14;
+static constexpr bool LOW_BATTERY_LED_ACTIVE_HIGH = false;
+
+static constexpr int MODE_STATUS_LED_PIN = WIFI_STATUS_LED_PIN;
+static constexpr bool MODE_STATUS_LED_ACTIVE_HIGH = WIFI_STATUS_LED_ACTIVE_HIGH;
+
+// ---------- INA236 battery monitor: not fitted (GPIO21 is the DAC SDA) ----------
+static constexpr bool BATTERY_MONITOR_ENABLED = false;
+static constexpr int BATTERY_I2C_SDA_PIN = 21;
+static constexpr int BATTERY_I2C_SCL_PIN = 19;
+
+}  // namespace board_config
+
+#else  // TPA3126 + PCM5122 board
+
 // Dedicated pin map for the TPA3126 + PCM5122 active-speaker PCB
 // (KiCad project Kicadprojects/TPA3126, schematic revision 2026-10-23).
 // Every assignment below was taken from the exported board netlist. This build
@@ -98,3 +174,5 @@ static constexpr int BATTERY_I2C_SDA_PIN = -1;
 static constexpr int BATTERY_I2C_SCL_PIN = -1;
 
 }  // namespace board_config
+
+#endif

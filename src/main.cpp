@@ -3,8 +3,12 @@
   Version: 2.4.0
   Framework: Arduino (PlatformIO)
 
-  Board: TPA3126 + PCM5122 active-speaker PCB (ESP32-WROVER-IE-N16R8)
-  Pin map:
+  Boards (pick with the PlatformIO environment; pins in include/board_config.h):
+    esp32-wrover-ie-n16r8  TPA3126 + PCM5122 active-speaker PCB (below)
+    coolcube-lm1875        CoolCube LM1875 PCB: PCM5122 SDA 21 / SCL 22, pot GPIO35,
+                           button GPIO23, LEDs GPIO32/33/14 (active low), no amp control
+
+  TPA3126 board pin map:
     GPIO26 -> PCM5122 BCK        GPIO25 -> PCM5122 LRCK    GPIO13 -> PCM5122 DIN
     GPIO21 -> PCM5122 SDA        GPIO19 -> PCM5122 SCL     GPIO18 -> PCM5122 XSMT
     GPIO27 -> TPA3126 SDZ (HIGH = enabled)
@@ -97,7 +101,12 @@ void setup() {
                 board_config::BT_STATUS_LED_PIN);
   Serial.printf("[button] pin=%d, press while running to toggle mode and reboot\n",
                 board_config::BOOT_MODE_BUTTON_PIN);
-  Serial.println("[battery] INA236 not fitted on this board; PVDD sense on GPIO36");
+  if (board_config::SUPPLY_SENSE_ADC_PIN >= 0) {
+    Serial.printf("[battery] INA236 not fitted on this board; PVDD sense on GPIO%d\n",
+                  board_config::SUPPLY_SENSE_ADC_PIN);
+  } else {
+    Serial.println("[battery] INA236 not fitted; no supply sense on this board");
+  }
   Serial.println("[serial] commands are lines ending in Enter: b, s, t, ?, amp ..., dsp ...");
   gModeLed.setMode(selectedMode);
   gModeSwitch.begin(selectedMode);
