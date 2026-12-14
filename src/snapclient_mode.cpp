@@ -15,6 +15,7 @@ ProjectSnapProcessorRTOS *gSnapProcessorForReport = nullptr;
 #include "channel_mode_store.h"
 #include "power_source_store.h"
 #include "amp_control.h"
+#include "dsp_control.h"
 #include "supply_monitor.h"
 #include "project_snap_processor_rtos.h"
 #include "snapclient_config.h"
@@ -23,6 +24,67 @@ namespace {
 
 constexpr uint8_t kEspImageHeaderMagic = 0xE9;
 constexpr unsigned int kStatusJsonReserveBytes = 2048;
+
+// Web DSP console: limits keep one request from stalling the main loop or
+// filling RAM. 191 characters matches the serial console's line buffer.
+constexpr size_t kDspLineMax = 191;
+constexpr unsigned kDspMaxLines = 64;
+constexpr size_t kDspReplyLimit = 24 * 1024;
+
+// Collects DSP command replies for the HTTP response, up to a size limit.
+class DspReplyBuffer : public Print {
+ public:
+  explicit DspReplyBuffer(String &text) : text_(text) {}
+  size_t write(uint8_t c) override {
+    if (text_.length() < kDspReplyLimit) {
+      text_ += char(c);
+    } else if (!truncated_) {
+      truncated_ = true;
+      text_ += "\n[web] reply truncated\n";
+    }
+    return 1;
+  }
+
+ private:
+  String &text_;
+  bool truncated_ = false;
+};
+
+// Served at / and /dsp. Sends each line to POST /api/dsp, the same commands
+// as the serial console.
+const char kDspConsolePage[] PROGMEM = R"HTML(<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Speaker DSP</title><style>
+body{font:15px system-ui,sans-serif;margin:0 auto;max-width:960px;padding:12px;background:#111;color:#ddd}
+h2{margin:4px 0 10px;font-weight:600}
+textarea,pre{width:100%;box-sizing:border-box;font:13px ui-monospace,Menlo,Consolas,monospace;background:#1b1b1b;color:#e8e8e8;border:1px solid #333;border-radius:6px;padding:8px}
+textarea{height:10em;resize:vertical}
+pre{height:58vh;overflow:auto;white-space:pre-wrap;margin:8px 0}
+button{font:inherit;margin:6px 6px 0 0;padding:6px 12px;border-radius:6px;border:1px solid #444;background:#2a2a2a;color:#eee;cursor:pointer}
+button.p{background:#2f5d9e;border-color:#2f5d9e}
+small{color:#999}
+</style></head><body>
+<h2>Speaker DSP <small id="h"></small></h2>
+<textarea id="c" spellcheck="false" placeholder="One command per line, the dsp prefix is optional. Ctrl/Cmd+Enter runs. Lines starting with # are skipped."></textarea>
+<div><button class="p" id="r">Run</button><button data-c="dsp status">Status</button><button data-c="dsp load">Load</button><button data-c="dsp preset">Presets</button><button data-c="dsp tone off">Tone off</button><button data-c="dsp save">Save</button><button data-c="dsp help">Help</button><button id="x">Clear output</button></div>
+<pre id="o"></pre>
+<small>Changes apply at once but are lost at reboot until you Save (dsp save). Saved settings are used in both Bluetooth and Wi-Fi modes; this page only works in Wi-Fi mode.</small>
+<script>
+const c=document.getElementById('c'),o=document.getElementById('o');let busy=false;
+document.getElementById('h').textContent=location.host;
+c.value=localStorage.getItem('dspCommands')||'';
+c.oninput=()=>localStorage.setItem('dspCommands',c.value);
+async function run(t){if(busy||!t.trim())return;busy=true;
+try{const r=await fetch('/api/dsp',{method:'POST',headers:{'Content-Type':'text/plain'},body:t});o.textContent+=await r.text();}
+catch(e){o.textContent+='! request failed: '+e+'\n';}
+busy=false;o.scrollTop=o.scrollHeight;}
+document.getElementById('r').onclick=()=>run(c.value);
+document.getElementById('x').onclick=()=>{o.textContent='';};
+document.querySelectorAll('[data-c]').forEach(b=>{b.onclick=()=>run(b.dataset.c);});
+c.onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();run(c.value);}};
+run('dsp status');
+</script></body></html>
+)HTML";
 
 void writeWifiStatusLed(bool on) {
   const int level = on
@@ -621,6 +683,10 @@ void SnapclientMode::beginControlApi() {
       HTTP_POST,
       [this]() { handleFirmwareUploadComplete(); },
       [this]() { handleFirmwareUploadRaw(); });
+  controlServer_.on("/", HTTP_GET, [this]() { sendDspConsolePage(); });
+  controlServer_.on("/dsp", HTTP_GET, [this]() { sendDspConsolePage(); });
+  controlServer_.on("/api/dsp", HTTP_POST, [this]() { handleDspCommand(); });
+  controlServer_.on("/api/dsp", HTTP_OPTIONS, [this]() { sendControlApiOptions(); });
   controlServer_.onNotFound([this]() {
     if (controlServer_.method() == HTTP_OPTIONS) {
       sendControlApiOptions();
@@ -633,6 +699,59 @@ void SnapclientMode::beginControlApi() {
   Serial.printf("[control] api=http://%s:%u/api/status\n",
                 WiFi.localIP().toString().c_str(),
                 app_config::CONTROL_API_PORT);
+  Serial.printf("[control] dsp console=http://%s:%u/dsp\n",
+                WiFi.localIP().toString().c_str(),
+                app_config::CONTROL_API_PORT);
+}
+
+void SnapclientMode::sendDspConsolePage() {
+  controlServer_.sendHeader("Cache-Control", "no-store");
+  controlServer_.sendHeader("Connection", "close");
+  controlServer_.send_P(200, "text/html; charset=utf-8", kDspConsolePage);
+  delay(0);
+}
+
+// POST /api/dsp: the body (text/plain, or a form field "cmd") holds one or
+// more serial-console DSP commands, one per line. The "dsp" prefix is
+// optional; blank lines and lines starting with # are skipped. Replies are the
+// console text, also echoed to Serial.
+void SnapclientMode::handleDspCommand() {
+  const String body =
+      controlServer_.hasArg("cmd") ? controlServer_.arg("cmd") : controlServer_.arg("plain");
+  String reply;
+  reply.reserve(1024);
+  DspReplyBuffer sink(reply);
+  unsigned lines = 0;
+  int start = 0;
+  while (start <= static_cast<int>(body.length())) {
+    int end = body.indexOf('\n', start);
+    if (end < 0) end = body.length();
+    String line = body.substring(start, end);
+    start = end + 1;
+    line.trim();
+    if (line.length() == 0 || line[0] == '#') continue;
+    if (++lines > kDspMaxLines) {
+      sink.printf("[web] stopped after %u commands; send the rest separately\n", kDspMaxLines);
+      break;
+    }
+    const bool hasPrefix = line.length() >= 3 && strncasecmp(line.c_str(), "dsp", 3) == 0 &&
+                           (line.length() == 3 || line[3] == ' ' || line[3] == '\t');
+    if (!hasPrefix) line = String("dsp ") + line;
+    sink.printf("> %s\n", line.c_str());
+    Serial.printf("[web] %s\n", line.c_str());
+    if (line.length() > kDspLineMax) {
+      sink.printf("[web] line longer than %u characters; not run\n", unsigned(kDspLineMax));
+      continue;
+    }
+    char buffer[kDspLineMax + 1];
+    memcpy(buffer, line.c_str(), line.length() + 1);
+    loop_watch::stage("snap:http-dsp");
+    dsp_control::command(buffer, sink);
+  }
+  if (lines == 0) sink.println("[web] no command; try dsp status");
+  addControlApiCorsHeaders();
+  controlServer_.send(200, "text/plain; charset=utf-8", reply);
+  delay(0);
 }
 
 void SnapclientMode::handleControlApi() {

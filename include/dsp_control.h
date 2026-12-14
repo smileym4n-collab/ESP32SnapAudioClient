@@ -1,10 +1,13 @@
 #pragma once
+#include <Arduino.h>
 #include "audio_dsp.h"
 
 namespace dsp_control {
 void begin(bool bluetooth);
 void service();
 void command(char *line);
+// Same, but the replies also go to `copy` (used by the web DSP console).
+void command(char *line, Print &copy);
 void format(unsigned rate, unsigned channels, unsigned bits);
 void outputStarted(bool started);
 void routing(unsigned mode);

@@ -49,6 +49,8 @@ class SnapclientMode : public RuntimeMode {
   void handleSetPowerSource();
   void handleFirmwareUploadRaw();
   void handleFirmwareUploadComplete();
+  void sendDspConsolePage();
+  void handleDspCommand();
   void quiesceAudioForOta();
   void failFirmwareUpload(int statusCode,
                           const char *error,

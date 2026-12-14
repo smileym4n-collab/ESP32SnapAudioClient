@@ -260,6 +260,10 @@ local echo and send-on-Enter; restart the monitor after updating the project.
 Only one monitor may hold the serial port at a time. Commands are lowercase and finish
 with CR or LF. Existing `b`, `s`, `t`, `?` and help shortcuts continue to work
 outside DSP lines. Maximum DSP line length is 191 characters; overflow is discarded.
+
+In Snapclient (Wi-Fi) mode the same commands also run from a web page at
+`http://<client-ip>:8080/dsp`, or `POST /api/dsp` with one command per line
+(see [control-api.md](control-api.md)). Replies are echoed on serial.
 `<output>` means `high` or `low`; `<slot>` is an integer 1–8. Edits apply to the active preset.
 
 | Command | Effect / range |

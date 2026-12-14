@@ -185,6 +185,15 @@ Failure response:
 }
 ```
 
+## DSP console
+
+```text
+GET  /dsp          (also /) web page
+POST /api/dsp      Content-Type: text/plain
+```
+
+The page and the endpoint run the serial-console DSP commands, one per line (`dsp` prefix optional, `#` lines skipped, at most 64 lines of 191 characters). The reply is the console text, also printed on serial. Changes apply at once; `dsp save` keeps them, and saved settings are used in Bluetooth mode too. There is no authentication, as with the other endpoints here: anyone on the LAN can change the DSP.
+
 ## Set Bluetooth Name
 
 ```text

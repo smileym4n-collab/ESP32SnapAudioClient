@@ -209,6 +209,37 @@ Invalid requests return:
 }
 ```
 
+## POST /api/dsp
+
+Runs speaker DSP commands, the same ones as the serial console (`dsp help` lists them). This endpoint is only available while the device is running in Snapclient mode on Wi-Fi. Settings saved with `dsp save` are used in both modes.
+
+Request:
+
+```http
+POST /api/dsp
+Content-Type: text/plain
+```
+
+```text
+dsp low peq 1 peak 4800 4 -6
+high gain -1
+dsp status
+```
+
+- One command per line, up to 64 lines and 191 characters a line.
+- The `dsp` prefix is optional; blank lines and lines starting with `#` are skipped.
+- A form field `cmd` is accepted in place of a plain-text body.
+
+The response is `text/plain`: each command echoed as `> dsp ...`, followed by its console reply (at most 24 KB). The same text is printed on the serial console. Changes apply at once and are lost at reboot unless `dsp save` is sent.
+
+```bash
+curl --data-binary 'dsp status' -H 'Content-Type: text/plain' http://<client-ip>:8080/api/dsp
+```
+
+## GET /dsp
+
+A small web page (also at `/`) for the same commands: a command box, buttons for status, load, presets, tone off, save and help, and the reply log. It loads nothing from the internet.
+
 ## POST /api/firmware
 
 Uploads a prebuilt PlatformIO firmware `.bin` app image to the inactive OTA partition. This endpoint is only available while the device is running in Snapclient mode on Wi-Fi.

@@ -18,6 +18,9 @@
 
 namespace dsp_control {
 namespace {
+// Where DSP messages go: Serial, or Serial plus a web reply while
+// command(line, copy) runs. Everything here runs in the main loop task.
+Print *con = &Serial;
 using namespace audio_dsp;
 constexpr char kPrefsNamespace[] = "speaker-dsp";
 constexpr char kPrefsKey[] = "config";
@@ -110,7 +113,7 @@ const char *dacPowerStateName(uint8_t state) {
 }
 void dacStatus() {
   if (!dacConfigured) {
-    Serial.println("[dsp-dac] I2C disabled");
+    con->println("[dsp-dac] I2C disabled");
     return;
   }
 
@@ -138,7 +141,7 @@ void dacStatus() {
       dacRead(109, shortStatus) && dacRead(114, xsmute) &&
       dacRead(118, power);
   if (!readOkay) {
-    Serial.printf("[dsp-dac] readback=FAILED address=0x%02X SDA=%d SCL=%d\n",
+    con->printf("[dsp-dac] readback=FAILED address=0x%02X SDA=%d SCL=%d\n",
                   board_config::PCM5122_I2C_ADDRESS,
                   board_config::PCM5122_I2C_SDA_PIN,
                   board_config::PCM5122_I2C_SCL_PIN);
@@ -147,10 +150,10 @@ void dacStatus() {
 
   const unsigned bckRatio =
       (static_cast<unsigned>(bckRatioHigh & 0x01) << 8) | bckRatioLow;
-  Serial.printf(
+  con->printf(
       "[dsp-dac] readback=OK addr=0x%02X mute=0x%02X format=0x%02X volumeL=0x%02X volumeR=0x%02X\n",
       board_config::PCM5122_I2C_ADDRESS, mute, format, volumeLeft, volumeRight);
-  Serial.printf(
+  con->printf(
       "[dsp-dac] clockConfig powerReq=0x%02X pll=0x%02X ref=0x%02X dacSrc=0x%02X P=%u J=%u D=%u R=%u DDSP=%u DDAC=%u DNCP=%u DOSR=%u IDAC=%u flex=0x%02X\n",
       powerRequest, pll, pllReference, dacClock,
       static_cast<unsigned>((pllP & 0x0F) + 1),
@@ -163,7 +166,7 @@ void dacStatus() {
       static_cast<unsigned>((osrDivider & 0x7F) + 1),
       static_cast<unsigned>((static_cast<unsigned>(idacMsb) << 8) | idacLsb),
       clockFlex);
-  Serial.printf(
+  con->printf(
       "[dsp-dac] fsCode=%u sckRatioCode=%u bckRatio=%u clock=0x%02X clockFault=0x%02X analogMute=0x%02X short=0x%02X xsmute=0x%02X boot=%s power=0x%X(%s)\n",
       static_cast<unsigned>((rate >> 4) & 0x07),
       static_cast<unsigned>(rate & 0x0F), bckRatio, clock, clockFault,
@@ -236,15 +239,15 @@ void hardwareBegin() {
 #endif
     if (dacOkay) dacOkay = dacProgram();
     if (!dacOkay) {
-      Serial.printf("[dsp] PCM5122 setup failed at register %d (I2C error %d: %s); DSP output held at zero. Try 'dsp i2ctest'\n",
+      con->printf("[dsp] PCM5122 setup failed at register %d (I2C error %d: %s); DSP output held at zero. Try 'dsp i2ctest'\n",
                     lastI2cRegister, lastI2cError, i2cErrorName(lastI2cError));
 #ifdef ESP32
       const auto &f = soft_i2c::lastFailure();
-      Serial.printf("[dsp] soft-I2C failure: byte %d bit %d, SDA=%s SCL=%s\n", f.stage, f.bit,
+      con->printf("[dsp] soft-I2C failure: byte %d bit %d, SDA=%s SCL=%s\n", f.stage, f.bit,
                     soft_i2c::sdaHigh() ? "HIGH" : "LOW", soft_i2c::sclHigh() ? "HIGH" : "LOW");
 #endif
     }
-    else Serial.printf("[dsp] PCM5122 ACK address=0x%02X SDA=%d SCL=%d; 3-wire BCK-PLL, 16-bit I2S, 0 dB, soft mute requested\n",
+    else con->printf("[dsp] PCM5122 ACK address=0x%02X SDA=%d SCL=%d; 3-wire BCK-PLL, 16-bit I2S, 0 dB, soft mute requested\n",
                        board_config::PCM5122_I2C_ADDRESS, sda, scl);
   }
   const int pin = board_config::VOLUME_ADC_PIN;
@@ -254,7 +257,7 @@ void hardwareBegin() {
       board_config::VOLUME_ADC_MAX > board_config::VOLUME_ADC_MIN;
   if (pin >= 0 && !potEnabled) {
     dacOkay = false;
-    Serial.println("[dsp] invalid/conflicting volume ADC configuration; output held at zero");
+    con->println("[dsp] invalid/conflicting volume ADC configuration; output held at zero");
   }
   if (potEnabled) {
     analogReadResolution(12);
@@ -266,7 +269,7 @@ void hardwareBegin() {
 // when it runs out they fail quietly (dropped packets, stalled streams).
 void memoryReport() {
 #ifdef ESP32
-  Serial.printf("[dsp] internal RAM free=%u min=%u largest=%u bytes; PSRAM free=%u\n",
+  con->printf("[dsp] internal RAM free=%u min=%u largest=%u bytes; PSRAM free=%u\n",
       unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
       unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
       unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -283,7 +286,7 @@ void loadReport() {
   {
     const uint32_t now = millis(), elapsed = now-serviceReportMs;
     if (serviceCalls && elapsed) {
-      Serial.printf("[dsp] main loop: %.1f ms average, %lu ms longest gap over %.1f s (pot read every 20 ms)\n",
+      con->printf("[dsp] main loop: %.1f ms average, %lu ms longest gap over %.1f s (pot read every 20 ms)\n",
           float(elapsed)/serviceCalls, static_cast<unsigned long>(serviceMaxGapMs), elapsed/1000.0f);
     }
     serviceCalls = 0; serviceMaxGapMs = 0; serviceReportMs = now;
@@ -293,18 +296,18 @@ void loadReport() {
     // means the digital chain is maxed and any further loudness is analog.
     const float peak = engine.takeOutputPeak();
     if (peak > 0) {
-      Serial.printf("[dsp] output peak %.1f dBFS since the last report%s\n", 20*log10f(peak),
+      con->printf("[dsp] output peak %.1f dBFS since the last report%s\n", 20*log10f(peak),
                     peak > 1 ? " (over full scale: clipped)" : "");
     }
   }
   const uint32_t us = busyUs.exchange(0), frames = busyFrames.exchange(0);
   const unsigned rate = requestedRate.load();
   if (!frames || !rate) {
-    Serial.println("[dsp] load: no audio processed since the last report");
+    con->println("[dsp] load: no audio processed since the last report");
     return;
   }
   const float realUs = frames*1e6f/rate;
-  Serial.printf("[dsp] load avg=%.1f%% of one core (%.0f us per 128 frames, budget %.0f us) over %.1f s\n",
+  con->printf("[dsp] load avg=%.1f%% of one core (%.0f us per 128 frames, budget %.0f us) over %.1f s\n",
       100*us/realUs, us*128.0f/frames, 128e6f/rate, realUs/1e6f);
 }
 
@@ -335,7 +338,7 @@ void bench() {
   if (!workspaceMemory) workspaceMemory = heap_caps_malloc(sizeof(Workspace), MALLOC_CAP_8BIT);
   int16_t input[256], output[256];  // 1 KB on the caller's stack
   if (!engineMemory || !workspaceMemory || !rate) {
-    Serial.printf("[dsp-bench] cannot allocate a temporary engine: engine(%u B)=%s workspace(%u B)=%s rate=%u; "
+    con->printf("[dsp-bench] cannot allocate a temporary engine: engine(%u B)=%s workspace(%u B)=%s rate=%u; "
         "internal free=%u largest=%u\n", unsigned(sizeof(Engine)), engineMemory ? "ok" : "FAILED",
         unsigned(sizeof(Workspace)), workspaceMemory ? "ok" : "FAILED", rate,
         unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -355,11 +358,11 @@ void bench() {
         {"filters only", &base}, {"+ limiter", &limit}, {"+ loudness", &loud},
         {"+ vbass", &vbass}, {"all stages", &all}, {"active preset", &config()}};
     const float budget = 1e6f/rate;
-    Serial.printf("[dsp-bench] Fs=%u Hz, %.2f us per frame is 100%% of one core\n", rate, budget);
+    con->printf("[dsp-bench] Fs=%u Hz, %.2f us per frame is 100%% of one core\n", rate, budget);
     for (const auto &run : runs) {
       const float us = benchConfig(*e, *run.config, rate, input, output);
-      if (us < 0) Serial.printf("[dsp-bench] %-13s invalid at this rate\n", run.name);
-      else Serial.printf("[dsp-bench] %-13s %.2f us/frame = %.1f%% of one core\n", run.name, us, 100*us/budget);
+      if (us < 0) con->printf("[dsp-bench] %-13s invalid at this rate\n", run.name);
+      else con->printf("[dsp-bench] %-13s %.2f us/frame = %.1f%% of one core\n", run.name, us, 100*us/budget);
       delay(1);
     }
     e->~Engine();
@@ -368,19 +371,19 @@ void bench() {
   heap_caps_free(engineMemory);
 }
 #else
-void bench() { Serial.println("[dsp-bench] ESP32 only"); }
+void bench() { con->println("[dsp-bench] ESP32 only"); }
 #endif
 
 void enhancementStatus(const Config &c) {
   const Loudness &l = c.loudness;
   const VirtualBass &b = c.bass;
   const Limiter &m = c.limiter;
-  Serial.printf("[dsp] loudness=%s ref=%.1f dB slope=%.2f bass=+%.1f dB @%.0f Hz treble=+%.1f dB @%.0f Hz now=+%.1f dB bass\n",
+  con->printf("[dsp] loudness=%s ref=%.1f dB slope=%.2f bass=+%.1f dB @%.0f Hz treble=+%.1f dB @%.0f Hz now=+%.1f dB bass\n",
       l.enabled ? "on" : "off", l.referenceDb, l.slope, l.bassDb, l.bassHz, l.trebleDb, l.trebleHz,
       engine.loudnessBassDb());
-  Serial.printf("[dsp] vbass=%s cutoff=%.0f Hz level=%.1f dB blend=%.2f (0=2nd, 1=3rd harmonic)\n",
+  con->printf("[dsp] vbass=%s cutoff=%.0f Hz level=%.1f dB blend=%.2f (0=2nd, 1=3rd harmonic)\n",
       b.enabled ? "on" : "off", b.cutoffHz, b.levelDb, b.blend);
-  Serial.printf("[dsp] limiter=%s threshold=%.1f dBFS release=%.0f ms lookahead=%u samples maxReduction=%.2f dB\n",
+  con->printf("[dsp] limiter=%s threshold=%.1f dBFS release=%.0f ms lookahead=%u samples maxReduction=%.2f dB\n",
       m.enabled ? "on" : "off", m.thresholdDb, m.releaseMs, kLimiterLookahead,
       -20*log10f(fmaxf(engine.takeLimiterMinGain(), 1e-6f)));
 }
@@ -388,34 +391,34 @@ void enhancementStatus(const Config &c) {
 void status() {
   const unsigned rate = requestedRate.load();
   const Config &c = config();
-  Serial.printf("[dsp] schema=%u preset=%s source=%s routing=%s Fs=%u appliedFs=%u format=%s settings=%s unsaved=%s pending=%s\n",
+  con->printf("[dsp] schema=%u preset=%s source=%s routing=%s Fs=%u appliedFs=%u format=%s settings=%s unsaved=%s pending=%s\n",
       kSchema, kPresetNames[store.active], bluetooth ? "Bluetooth" : "Snapcast", bluetooth ? "0.5L+0.5R" :
       (route.load() == 1 ? "LEFT -> mono" : route.load() == 2 ? "RIGHT -> mono" : "stereo -> 0.5L+0.5R"),
       rate, engine.appliedRate(), validFormat.load() ? "stereo16" : "unsupported: ZERO", configState,
       unsaved ? "yes" : "no", (dirty || engine.pending()) ? "yes" : "no");
-  Serial.printf("[dsp] HIGH=%s LOW=%s masterTarget=%.2f dB control=%s ADC=%d filtered=%.1f gate=%s headroom=%.2f dB\n",
+  con->printf("[dsp] HIGH=%s LOW=%s masterTarget=%.2f dB control=%s ADC=%d filtered=%.1f gate=%s headroom=%.2f dB\n",
       c.highRight ? "RIGHT" : "LEFT", c.highRight ? "LEFT" : "RIGHT",
       masterDb, potEnabled ? "pot" : "shell", adcRaw, potFiltered, outputGateOpen ? "open" : "closed",
       20*log10f(appliedHeadroom));
-  Serial.printf("[dsp] I2C=%s DAC=%s coefficients=%s outputStarted=%s stop=%s ready=%s tone=%.1f Hz %.1f dBFS (never saved)\n",
+  con->printf("[dsp] I2C=%s DAC=%s coefficients=%s outputStarted=%s stop=%s ready=%s tone=%.1f Hz %.1f dBFS (never saved)\n",
       dacConfigured ? "configured" : "disabled", !dacOkay ? "FAULT/ZERO" : dacMuted ? "muted" : "released",
       preparedValid ? "valid" : "INVALID/ZERO", started.load() ? "yes" : "no", stopped ? "yes" : "no",
       outputReadyState ? "yes" : "no", toneHz, toneDb);
-  Serial.printf("[dsp] clips=%lu max128FrameBlock=%lu us engine=%u bytes\n",
+  con->printf("[dsp] clips=%lu max128FrameBlock=%lu us engine=%u bytes\n",
       (unsigned long)engine.clipped(), (unsigned long)maxBlockUs.load(), unsigned(sizeof(engine)));
   loadReport();
   enhancementStatus(c);
   for (unsigned ch = 0; ch < 2; ++ch) {
     const auto &o = c.output[ch];
     const long samples = lroundf(o.delayMs*rate/1000);
-    Serial.printf("[dsp] %s hpf=%s %.1f Hz lpf=%s %.1f Hz gain=%.2f dB mute=%s polarity=%s "
+    con->printf("[dsp] %s hpf=%s %.1f Hz lpf=%s %.1f Hz gain=%.2f dB mute=%s polarity=%s "
                   "delay=%.5f ms -> %ld samples (%.2f us at %u Hz)\n",
         ch == 0 ? "HIGH" : "LOW", passTypes[unsigned(o.highpass)], o.highpassHz,
         passTypes[unsigned(o.lowpass)], o.lowpassHz, o.gainDb, o.muted ? "on" : "off",
         o.inverted ? "invert" : "normal", o.delayMs, samples, samples*1e6f/rate, rate);
     for (unsigned i = 0; i < kPeqSlots; ++i) {
       const auto &p = o.peq[i];
-      Serial.printf("  peq %u %s %s %.1f Hz Q=%.3f gain=%.2f dB\n", i+1,
+      con->printf("  peq %u %s %s %.1f Hz Q=%.3f gain=%.2f dB\n", i+1,
           p.enabled ? "on" : "bypass", types[unsigned(p.type)], p.frequency, p.q, p.gainDb);
     }
   }
@@ -431,16 +434,16 @@ const char *byteName(int stage) {
   }
 }
 void lineLevels(const char *when) {
-  Serial.printf("[i2ctest] %s: SDA=%s SCL=%s\n", when,
+  con->printf("[i2ctest] %s: SDA=%s SCL=%s\n", when,
                 soft_i2c::sdaHigh() ? "HIGH" : "LOW", soft_i2c::sclHigh() ? "HIGH" : "LOW");
 }
 void reportResult(const char *what, int error) {
   if (error == 0) {
-    Serial.printf("[i2ctest] %-28s OK\n", what);
+    con->printf("[i2ctest] %-28s OK\n", what);
     return;
   }
   const auto &f = soft_i2c::lastFailure();
-  Serial.printf("[i2ctest] %-28s FAIL error %d (%s) in %s byte, bit %d\n", what, error,
+  con->printf("[i2ctest] %-28s FAIL error %d (%s) in %s byte, bit %d\n", what, error,
                 i2cErrorName(error), byteName(f.stage), f.bit);
 }
 void scanBus(int sda, int scl) {
@@ -448,12 +451,12 @@ void scanBus(int sda, int scl) {
   unsigned found = 0;
   for (uint8_t address = 0x08; address < 0x78; ++address) {
     if (soft_i2c::probe(address) == 0) {
-      Serial.printf("[dsp-scan] SDA=%d SCL=%d: device ACK at 0x%02X%s\n", sda, scl, address,
+      con->printf("[dsp-scan] SDA=%d SCL=%d: device ACK at 0x%02X%s\n", sda, scl, address,
                     address == board_config::PCM5122_I2C_ADDRESS ? " (expected PCM5122)" : "");
       ++found;
     }
   }
-  if (!found) Serial.printf("[dsp-scan] SDA=%d SCL=%d: no devices\n", sda, scl);
+  if (!found) con->printf("[dsp-scan] SDA=%d SCL=%d: no devices\n", sda, scl);
 }
 #endif
 void i2cScan() {
@@ -461,14 +464,14 @@ void i2cScan() {
   const int sda = board_config::PCM5122_I2C_SDA_PIN;
   const int scl = board_config::PCM5122_I2C_SCL_PIN;
   soft_i2c::begin(sda, scl, 50000);
-  Serial.printf("[dsp-scan] idle levels (pads released, pull-ups only): SDA GPIO%d=%s SCL GPIO%d=%s\n",
+  con->printf("[dsp-scan] idle levels (pads released, pull-ups only): SDA GPIO%d=%s SCL GPIO%d=%s\n",
                 sda, soft_i2c::sdaHigh() ? "HIGH" : "LOW", scl, soft_i2c::sclHigh() ? "HIGH" : "LOW");
   scanBus(sda, scl);
   scanBus(scl, sda);  // in case SDA/SCL are swapped on the board
   soft_i2c::begin(sda, scl, 50000);
-  Serial.println("[dsp-scan] done (software I2C, 50 kHz). 'dsp dac init' retries PCM5122 setup");
+  con->println("[dsp-scan] done (software I2C, 50 kHz). 'dsp dac init' retries PCM5122 setup");
 #else
-  Serial.println("[dsp-scan] ESP32 only");
+  con->println("[dsp-scan] ESP32 only");
 #endif
 }
 void i2cTest() {
@@ -478,7 +481,7 @@ void i2cTest() {
   const uint8_t a = board_config::PCM5122_I2C_ADDRESS;
   for (uint32_t hz : {50000u, 10000u}) {
     soft_i2c::begin(sda, scl, hz);
-    Serial.printf("[i2ctest] --- software I2C %lu Hz, SDA=%d SCL=%d ---\n",
+    con->printf("[i2ctest] --- software I2C %lu Hz, SDA=%d SCL=%d ---\n",
                   static_cast<unsigned long>(hz), sda, scl);
     lineLevels("idle");
     reportResult("probe 0x4C", soft_i2c::probe(a));
@@ -487,45 +490,45 @@ void i2cTest() {
     uint8_t v = 0;
     int e = soft_i2c::readRegister(a, 2, v);
     reportResult("read P0 R2 (standby)", e);
-    if (!e) Serial.printf("[i2ctest]   R2 = 0x%02X\n", v);
+    if (!e) con->printf("[i2ctest]   R2 = 0x%02X\n", v);
     e = soft_i2c::readRegister(a, 118, v);
     reportResult("read P0 R118 (power state)", e);
-    if (!e) Serial.printf("[i2ctest]   R118 = 0x%02X\n", v);
+    if (!e) con->printf("[i2ctest]   R118 = 0x%02X\n", v);
     lineLevels("after reads");
-    Serial.printf("[i2ctest] clock stretching seen=%s\n", soft_i2c::stretchSeen() ? "YES" : "no");
+    con->printf("[i2ctest] clock stretching seen=%s\n", soft_i2c::stretchSeen() ? "YES" : "no");
   }
   soft_i2c::begin(sda, scl, 50000);
-  Serial.println("[i2ctest] done");
+  con->println("[i2ctest] done");
 #else
-  Serial.println("[i2ctest] ESP32 only");
+  con->println("[i2ctest] ESP32 only");
 #endif
 }
 void dacReinit() {
-  if (!dacConfigured) { Serial.println("[dsp] PCM5122 I2C disabled"); return; }
+  if (!dacConfigured) { con->println("[dsp] PCM5122 I2C disabled"); return; }
   lastI2cError = 0; lastI2cRegister = -1;
   dacMuted = true;
   dacOkay = dacProgram();
   if (dacOkay) {
-    Serial.printf("[dsp] PCM5122 re-initialised OK at 0x%02X\n", board_config::PCM5122_I2C_ADDRESS);
+    con->printf("[dsp] PCM5122 re-initialised OK at 0x%02X\n", board_config::PCM5122_I2C_ADDRESS);
   } else {
-    Serial.printf("[dsp] PCM5122 re-init failed at register %d (I2C error %d: %s)\n",
+    con->printf("[dsp] PCM5122 re-init failed at register %d (I2C error %d: %s)\n",
                   lastI2cRegister, lastI2cError, i2cErrorName(lastI2cError));
   }
 }
 void help() {
-  Serial.println("dsp status | dac | dac init | scan | i2ctest | help | save | defaults [all]");
-  Serial.println("dsp preset | preset rew|original    (switch tuning; both are saved by 'dsp save')");
-  Serial.println("dsp crossover <Hz>    (sets HIGH hpf and LOW lpf together) | map high-left|high-right");
-  Serial.println("dsp high|low hpf|lpf <Hz> [lr2|bw2|lr4|bw4] | hpf|lpf off");
-  Serial.println("dsp master <-80..0 dB> (only with the volume pot disabled; -80=mute)");
-  Serial.println("dsp high|low gain <dB> | mute on|off | polarity normal|invert | delay <ms> | delayus <us>");
-  Serial.println("dsp high|low peq <1..8> peak|lowshelf|highshelf <Hz> <Q> <dB>");
-  Serial.println("dsp high|low peq <1..8> notch <Hz> <Q>");
-  Serial.println("dsp high|low peq <1..8> on|off|clear | peq clear");
-  Serial.println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | load | bench");
-  Serial.println("dsp loud on|off | ref <-60..0 dB> | slope <0..1> | bass <0..12 dB> [Hz] | treble <0..12 dB> [Hz]");
-  Serial.println("dsp vbass on|off | freq <40..250 Hz> | level <-30..6 dB> | blend <0..1>");
-  Serial.println("dsp limit on|off | threshold <-24..0 dBFS> | release <10..2000 ms>");
+  con->println("dsp status | dac | dac init | scan | i2ctest | help | save | defaults [all]");
+  con->println("dsp preset | preset rew|original    (switch tuning; both are saved by 'dsp save')");
+  con->println("dsp crossover <Hz>    (sets HIGH hpf and LOW lpf together) | map high-left|high-right");
+  con->println("dsp high|low hpf|lpf <Hz> [lr2|bw2|lr4|bw4] | hpf|lpf off");
+  con->println("dsp master <-80..0 dB> (only with the volume pot disabled; -80=mute)");
+  con->println("dsp high|low gain <dB> | mute on|off | polarity normal|invert | delay <ms> | delayus <us>");
+  con->println("dsp high|low peq <1..8> peak|lowshelf|highshelf <Hz> <Q> <dB>");
+  con->println("dsp high|low peq <1..8> notch <Hz> <Q>");
+  con->println("dsp high|low peq <1..8> on|off|clear | peq clear");
+  con->println("dsp tone <Hz> [dBFS=-30] | tone off | pot log on|off | load | bench");
+  con->println("dsp loud on|off | ref <-60..0 dB> | slope <0..1> | bass <0..12 dB> [Hz] | treble <0..12 dB> [Hz]");
+  con->println("dsp vbass on|off | freq <40..250 Hz> | level <-30..6 dB> | blend <0..1>");
+  con->println("dsp limit on|off | threshold <-24..0 dBFS> | release <10..2000 ms>");
 }
 bool number(const char *s, float &value) {
   if (!s || !*s) return false;
@@ -548,7 +551,7 @@ void begin(bool isBluetooth) {
     if (memory) workspace = new (memory) Workspace{};
   }
   workspaceOkay = engine.begin(workspace);
-  Serial.printf("[dsp] workspace=%s bytes=%u internal-engine=%u bytes\n",
+  con->printf("[dsp] workspace=%s bytes=%u internal-engine=%u bytes\n",
       workspaceOkay ? "ready (PSRAM on ESP32)" : "FAILED/output ZERO",
       unsigned(sizeof(Workspace)), unsigned(sizeof(engine)));
   store = storeDefaults();
@@ -623,7 +626,7 @@ void service() {
       engine.setAllowed(false);
       outputReadyState = false;
       preparedValid = false;
-      if (compiledRate != rate || dirty) Serial.printf("[dsp] output ZERO: %s\n", error);
+      if (compiledRate != rate || dirty) con->printf("[dsp] output ZERO: %s\n", error);
       compiledRate = rate;
       dirty = false;
       return;
@@ -658,7 +661,7 @@ void service() {
     const int potStep = (board_config::VOLUME_ADC_MAX - board_config::VOLUME_ADC_MIN) / 50;
     if (potLogEnabled && (lastPotReportRaw < 0 ||
         (now-lastPotReportMs >= 250 && abs(filteredRaw-lastPotReportRaw) >= potStep))) {
-      Serial.printf("[dsp-pot] GPIO%d raw=%d filtered=%.1f position=%.1f%% master=%.2f dB\n",
+      con->printf("[dsp-pot] GPIO%d raw=%d filtered=%.1f position=%.1f%% master=%.2f dB\n",
           board_config::VOLUME_ADC_PIN, adcRaw, potFiltered, position*100, masterDb);
       lastPotReportMs = now;
       lastPotReportRaw = filteredRaw;
@@ -669,7 +672,7 @@ void service() {
   if (ready && dacMuted) {
     if (dacConfigured) dacOkay = dacWrite(0, 0) && dacWrite(3, 0);
     if (dacOkay) dacMuted = false;
-    else Serial.println("[dsp] DAC unmute failed; output held at zero");
+    else con->println("[dsp] DAC unmute failed; output held at zero");
   }
   outputReadyState = ready && dacOkay && !dacMuted;
   engine.setAllowed(ready && dacOkay);
@@ -685,11 +688,11 @@ void command(char *line) {
   unsigned n = 0;
   char *context = nullptr;
   for (char *s = strtok_r(line, " \t", &context); s; s = strtok_r(nullptr, " \t", &context)) {
-    if (n == 12) { Serial.println("[dsp] too many arguments"); return; }
+    if (n == 12) { con->println("[dsp] too many arguments"); return; }
     tokens[n++] = s;
   }
   auto eq = [&](unsigned i, const char *s) { return i < n && strcmp(tokens[i], s) == 0; };
-  if (!eq(0, "dsp")) { Serial.println("[dsp] expected 'dsp'; use dsp help"); return; }
+  if (!eq(0, "dsp")) { con->println("[dsp] expected 'dsp'; use dsp help"); return; }
   if (n == 1 || (n == 2 && eq(1, "help"))) { help(); return; }
   if (n == 2 && eq(1, "status")) { status(); return; }
   if (n == 2 && eq(1, "load")) { loadReport(); return; }
@@ -698,14 +701,14 @@ void command(char *line) {
   if (n == 2 && eq(1, "scan")) { i2cScan(); return; }
   if (n == 4 && eq(1, "pot") && eq(2, "log") && (eq(3, "on") || eq(3, "off"))) {
     potLogEnabled = eq(3, "on");
-    Serial.printf("[dsp-pot] live log %s\n", potLogEnabled ? "on" : "off");
+    con->printf("[dsp-pot] live log %s\n", potLogEnabled ? "on" : "off");
     return;
   }
   if (n == 2 && eq(1, "i2ctest")) { i2cTest(); return; }
   if (n == 3 && eq(1, "dac") && eq(2, "init")) { dacReinit(); return; }
   if (n == 2 && eq(1, "preset")) {
     for (unsigned i = 0; i < kPresets; ++i) {
-      Serial.printf("[dsp] preset %s%s\n", kPresetNames[i], i == store.active ? " (active)" : "");
+      con->printf("[dsp] preset %s%s\n", kPresetNames[i], i == store.active ? " (active)" : "");
     }
     return;
   }
@@ -713,12 +716,12 @@ void command(char *line) {
   if (n == 3 && eq(1, "tone") && eq(2, "off")) {
     toneHz = 0;
     dirty = true;
-    Serial.println("[dsp] tone off (runtime only)");
+    con->println("[dsp] tone off (runtime only)");
     return;
   }
   if (n == 2 && eq(1, "save")) {
     const char *error = nullptr;
-    if (!validate(store, requestedRate.load(), error)) { Serial.printf("[dsp] %s\n", error); return; }
+    if (!validate(store, requestedRate.load(), error)) { con->printf("[dsp] %s\n", error); return; }
     Preferences prefs;
     bool saved = prefs.begin(kPrefsNamespace, false);
     if (saved) {
@@ -726,7 +729,7 @@ void command(char *line) {
       prefs.end();
     }
     if (saved) { unsaved = false; configState = "NVS"; }
-    Serial.println(saved ? "[dsp] saved both presets and the active preset (tone excluded)" : "[dsp] NVS save FAILED");
+    con->println(saved ? "[dsp] saved both presets and the active preset (tone excluded)" : "[dsp] NVS save FAILED");
     return;
   }
 
@@ -741,7 +744,7 @@ void command(char *line) {
     next = storeDefaults(); next.masterDb = master; nextTone = 0; okay = true;
   } else if (n == 3 && eq(1, "preset")) {
     for (unsigned i = 0; i < kPresets; ++i) if (eq(2, kPresetNames[i])) { next.active = i; okay = true; }
-    if (!okay) { Serial.println("[dsp] unknown preset; use rew or original"); return; }
+    if (!okay) { con->println("[dsp] unknown preset; use rew or original"); return; }
   } else if (n == 3 && eq(1, "crossover")) {
     float hz = 0;
     okay = number(tokens[2], hz);
@@ -750,7 +753,7 @@ void command(char *line) {
     if (c.output[0].highpass == PassType::Off) c.output[0].highpass = PassType::LR4;
     if (c.output[1].lowpass == PassType::Off) c.output[1].lowpass = PassType::LR4;
   } else if (n == 3 && eq(1, "master")) {
-    if (potEnabled) { Serial.println("[dsp] master is owned by the volume pot"); return; }
+    if (potEnabled) { con->println("[dsp] master is owned by the volume pot"); return; }
     okay = number(tokens[2], next.masterDb);
     masterOnly = true;
   } else if (n == 3 && eq(1, "map")) {
@@ -813,7 +816,7 @@ void command(char *line) {
       else if (n >= 5) {
         float slot;
         if (!number(tokens[3], slot) || slot < 1 || slot > kPeqSlots || floorf(slot) != slot) {
-          Serial.println("[dsp] PEQ slot must be integer 1..8");
+          con->println("[dsp] PEQ slot must be integer 1..8");
           return;
         }
         auto &p = o.peq[unsigned(slot) - 1];
@@ -834,12 +837,12 @@ void command(char *line) {
       }
     }
   }
-  if (!okay) { Serial.println("[dsp] invalid command/number; use dsp help"); return; }
+  if (!okay) { con->println("[dsp] invalid command/number; use dsp help"); return; }
   const char *error = nullptr;
   Prepared check;
   if (!validate(next, requestedRate.load(), error) ||
       !prepare(next.presets[next.active], requestedRate.load(), nextTone, nextLevel, check, error)) {
-    Serial.printf("[dsp] %s\n", error);
+    con->printf("[dsp] %s\n", error);
     return;
   }
   store = next;
@@ -850,7 +853,34 @@ void command(char *line) {
   // clear filter state, fade 10 ms. Master changes only slew the gain.
   if (!masterOnly) dirty = true;
   masterUpdate();
-  Serial.printf("[dsp] applied to preset '%s' in RAM (headroom %.2f dB); dsp save persists\n",
+  con->printf("[dsp] applied to preset '%s' in RAM (headroom %.2f dB); dsp save persists\n",
                 kPresetNames[store.active], 20*log10f(check.headroom));
+}
+namespace {
+// Writes to Serial and to a second sink, so a web command is still logged.
+class TeePrint : public Print {
+ public:
+  explicit TeePrint(Print &copy) : copy_(copy) {}
+  size_t write(uint8_t c) override {
+    Serial.write(c);
+    copy_.write(c);
+    return 1;
+  }
+  size_t write(const uint8_t *buffer, size_t size) override {
+    Serial.write(buffer, size);
+    copy_.write(buffer, size);
+    return size;
+  }
+
+ private:
+  Print &copy_;
+};
+}  // namespace
+void command(char *line, Print &copy) {
+  TeePrint tee(copy);
+  Print *previous = con;
+  con = &tee;
+  command(line);
+  con = previous;
 }
 }  // namespace dsp_control

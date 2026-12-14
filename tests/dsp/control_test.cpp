@@ -113,5 +113,20 @@ int main() {
   process(silence,output,128);
   for (auto x : output) assert(x == 0);
   Wire1.ack = 0;
+  {  // A web command's replies reach both its own sink and Serial.
+    struct Capture : Print {
+      std::string text;
+      using Print::write;
+      size_t write(uint8_t c) override {text += char(c); return 1;}
+    } web;
+    Serial.output.clear();
+    char line[] = "dsp high gain -2";
+    command(line, web);
+    assert(web.text.find("applied to preset") != std::string::npos);
+    assert(Serial.output == web.text);
+    Serial.output.clear();
+    cmd("dsp tone off");
+    assert(web.text.find("tone off") == std::string::npos && !Serial.output.empty());
+  }
   puts("DSP shell, presets, schema-1 migration, NVS restore/defaults and tone-exclusion checks passed");
 }
