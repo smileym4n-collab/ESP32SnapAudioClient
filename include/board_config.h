@@ -54,7 +54,9 @@ static constexpr int VOLUME_ADC_MAX = 4095;
 static constexpr float VOLUME_MIN_DB = -60.0f;
 
 // ---------- Mode button (momentary switch to GND) ----------
-static constexpr int BOOT_MODE_BUTTON_PIN = 23;
+// IO34 (net /BTN, J4 pin 6). IO34 is input-only with no internal pulls;
+// R47 10K to 3V3 is the pull-up.
+static constexpr int BOOT_MODE_BUTTON_PIN = 34;
 static constexpr bool BOOT_MODE_BUTTON_USE_PULLUP = true;
 static constexpr int BOOT_MODE_BUTTON_ACTIVE_LEVEL = LOW;
 

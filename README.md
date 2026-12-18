@@ -83,7 +83,7 @@ are the ones the original `main` firmware used on this board:
 | PCM5122 BCK / LRCK / DIN | `GPIO26` / `GPIO25` / `GPIO13` | No MCLK |
 | PCM5122 SDA / SCL | `GPIO21` / `GPIO22` | Address `0x4C` |
 | Volume pot wiper | `GPIO35` | Provisional endpoints 0..4095, -60 dB to 0 dB |
-| Mode button | `GPIO23` | To GND, internal pull-up |
+| Mode button | `GPIO34` | J4 pin 6 to GND, R47 10k pull-up (IO34 has no internal pulls) |
 | Wi-Fi / Bluetooth / low-battery LEDs | `GPIO32` / `GPIO33` / `GPIO14` | Common-anode, active low |
 
 The LM1875s have no shutdown, mute or fault lines and there is no XSMT or supply
